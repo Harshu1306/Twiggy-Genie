@@ -6,11 +6,15 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.agent.genie import create_chat_session, run_genie_turn_sse
+from app.agent.genie import (
+    create_chat_session,
+    run_edited_genie_turn_sse,
+    run_genie_turn_sse,
+)
 from app.api.deps import extract_bearer_token, get_current_user
 from app.config import get_settings
 from app.db import get_db
-from app.models import ChatSession, User
+from app.models import ChatMessage, ChatSession, User
 from app.schemas.chat import (
     ChatMessageOut,
     ChatSendMessageRequest,
@@ -111,6 +115,55 @@ async def send_message_sse_endpoint(
             session_id=session_id,
             user_id=current_user.id,
             user_text=payload.content,
+            bearer_token=raw_token,
+            mcp_url=mcp_url,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/api/chat/sessions/{session_id}/messages/{message_id}/edit")
+async def edit_message_sse_endpoint(
+    session_id: UUID,
+    message_id: UUID,
+    payload: ChatSendMessageRequest,
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Edit an earlier user message: rewind later history, invalidate pending confirmations, re-run."""
+    cs = db.scalar(
+        select(ChatSession).where(
+            ChatSession.id == session_id, ChatSession.user_id == current_user.id
+        )
+    )
+    if cs is None:
+        raise ServiceError("SESSION_NOT_FOUND", "Chat session not found.", 404)
+
+    target = db.scalar(
+        select(ChatMessage).where(
+            ChatMessage.id == message_id, ChatMessage.session_id == session_id
+        )
+    )
+    if target is None:
+        raise ServiceError("MESSAGE_NOT_FOUND", "Chat message not found.", 404)
+    if target.role != "user":
+        raise ServiceError("INVALID_EDIT_TARGET", "Only user messages can be edited.", 400)
+
+    raw_token = extract_bearer_token(authorization)
+    mcp_url = _resolve_self_mcp_url(request)
+
+    return StreamingResponse(
+        run_edited_genie_turn_sse(
+            session_id=session_id,
+            message_id=message_id,
+            user_id=current_user.id,
+            new_text=payload.content,
             bearer_token=raw_token,
             mcp_url=mcp_url,
         ),

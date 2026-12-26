@@ -1,7 +1,16 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Check, Loader2, Send, Sparkles } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Info,
+  Loader2,
+  Pencil,
+  Send,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { extractSuggestedDishes } from "@/lib/dishIllustration";
 import type { ChatMessage, OrderSummary } from "@/lib/types";
 import { DishIllustration } from "./DishIllustration";
@@ -13,7 +22,10 @@ interface ChatPanelProps {
   streaming: boolean;
   pendingConfirmationStep: number;
   pendingBudgetOverride: boolean;
+  editNotice?: string | null;
+  onDismissEditNotice?: () => void;
   onSend: (text: string) => void;
+  onEditMessage: (messageId: string, newText: string) => void;
   onOrderChanged: (order: OrderSummary) => void;
 }
 
@@ -29,21 +41,74 @@ export function ChatPanel({
   streaming,
   pendingConfirmationStep,
   pendingBudgetOverride,
+  editNotice,
+  onDismissEditNotice,
   onSend,
+  onEditMessage,
   onOrderChanged,
 }: ChatPanelProps) {
   const [input, setInput] = useState("");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, streaming]);
 
+  // Cancel any open edit box if Genie starts replying.
+  useEffect(() => {
+    if (streaming && editingId) {
+      setEditingId(null);
+      setEditDraft("");
+    }
+  }, [streaming, editingId]);
+
   function submit(text: string) {
     const trimmed = text.trim();
     if (!trimmed || streaming) return;
     setInput("");
     onSend(trimmed);
+  }
+
+  async function handleCopy(msg: ChatMessage) {
+    try {
+      await navigator.clipboard.writeText(msg.content);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = msg.content;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "absolute";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopiedId(msg.id);
+    window.setTimeout(() => {
+      setCopiedId((cur) => (cur === msg.id ? null : cur));
+    }, 1500);
+  }
+
+  function startEdit(msg: ChatMessage) {
+    if (streaming) return;
+    setEditingId(msg.id);
+    setEditDraft(msg.content);
+  }
+
+  function cancelEdit() {
+    setEditingId(null);
+    setEditDraft("");
+  }
+
+  function saveEdit(messageId: string) {
+    const trimmed = editDraft.trim();
+    if (!trimmed || streaming) return;
+    setEditingId(null);
+    setEditDraft("");
+    onEditMessage(messageId, trimmed);
   }
 
   return (
@@ -63,6 +128,28 @@ export function ChatPanel({
           </div>
         </div>
       </div>
+
+      {editNotice && (
+        <div
+          role="status"
+          className="flex items-start justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900"
+        >
+          <div className="flex items-start gap-1.5">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <span>{editNotice}</span>
+          </div>
+          {onDismissEditNotice && (
+            <button
+              type="button"
+              onClick={onDismissEditNotice}
+              aria-label="Dismiss notice"
+              className="rounded p-0.5 text-amber-700 hover:bg-amber-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Message list */}
       <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
@@ -91,94 +178,195 @@ export function ChatPanel({
         )}
 
         {messages.map((msg) => {
+          const isUser = msg.role === "user";
+          const isEditing = isUser && editingId === msg.id;
+          const isCopied = copiedId === msg.id;
           const suggestedDishes =
-            msg.role === "assistant" && !msg.order
+            !isUser && !msg.order
               ? extractSuggestedDishes(msg.tool_calls, msg.content)
               : [];
 
           return (
             <div
               key={msg.id}
-              className={`flex ${
-                msg.role === "user" ? "justify-end" : "justify-start"
+              className={`flex flex-col ${
+                isUser ? "items-end" : "items-start"
               }`}
             >
-              <div
-                className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed sm:max-w-[85%] ${
-                  msg.role === "user"
-                    ? "bg-slate-900 text-white"
-                    : "border border-slate-200 bg-white text-slate-800 shadow-xs"
-                }`}
-              >
-                {msg.role === "assistant" && msg.tool_calls && (
-                  <ToolTrace items={msg.tool_calls} />
-                )}
-
-                <div className="whitespace-pre-wrap">{msg.content}</div>
-
-                {suggestedDishes.length > 0 && (
-                  <div className="mt-3 space-y-1.5">
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {suggestedDishes.map((dish) => (
-                        <div
-                          key={`${dish.dishId}-${dish.dishName}`}
-                          className="flex items-center gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-2"
-                        >
-                          <DishIllustration
-                            dishName={dish.dishName}
-                            cuisine={dish.cuisine}
-                            size="md"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-semibold text-slate-900">
-                              {dish.quantity ? `${dish.quantity}x ` : ""}
-                              {dish.dishName}
-                            </div>
-                            {dish.restaurantName && (
-                              <div className="truncate text-[11px] text-slate-500">
-                                {dish.restaurantName}
-                              </div>
-                            )}
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
-                              <span className="font-semibold text-slate-900">
-                                ₹{dish.price}
-                              </span>
-                              {dish.vegType && (
-                                <span className="rounded bg-white px-1.5 py-0.5 text-[10px] capitalize text-slate-600 ring-1 ring-slate-200">
-                                  {dish.vegType}
-                                </span>
-                              )}
-                              {typeof dish.spiceLevel === "number" && (
-                                <span className="text-[10px] text-slate-500">
-                                  spice {dish.spiceLevel}/5
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                    <p className="text-[10px] text-slate-400">
-                      Illustrative image
-                    </p>
-                  </div>
-                )}
-
-                {msg.role === "assistant" && msg.order && (
-                  <OrderTracker
-                    initialOrder={msg.order}
-                    onOrderChanged={onOrderChanged}
+              {isEditing ? (
+                <div className="w-full max-w-[92%] rounded-2xl border border-orange-300 bg-orange-50/40 p-3 sm:max-w-[85%]">
+                  <label
+                    htmlFor={`edit-msg-${msg.id}`}
+                    className="mb-1 block text-[11px] font-semibold text-slate-600"
+                  >
+                    Edit your message
+                  </label>
+                  <textarea
+                    id={`edit-msg-${msg.id}`}
+                    rows={2}
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        cancelEdit();
+                      } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                        e.preventDefault();
+                        saveEdit(msg.id);
+                      }
+                    }}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-orange-500"
+                    autoFocus
                   />
-                )}
-
-                {msg.role === "assistant" && msg.metrics && (
-                  <div className="mt-2 flex flex-wrap gap-2 border-t border-slate-100 pt-1.5 text-[10px] text-slate-400">
-                    <span>{msg.metrics.tool_call_count} tool calls</span>
-                    <span>·</span>
-                    <span>{Math.round(msg.metrics.latency_ms)} ms</span>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] text-slate-500">
+                      Saving removes later chat messages and requires a fresh
+                      confirmation.
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={cancelEdit}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={streaming || !editDraft.trim()}
+                        onClick={() => saveEdit(msg.id)}
+                        className="rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-orange-700 focus:outline-none focus:ring-2 focus:ring-orange-500 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Save
+                      </button>
+                    </div>
                   </div>
-                )}
-              </div>
+                </div>
+              ) : (
+                <>
+                  <div
+                    className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed sm:max-w-[85%] ${
+                      isUser
+                        ? "bg-slate-900 text-white"
+                        : "border border-slate-200 bg-white text-slate-800 shadow-xs"
+                    }`}
+                  >
+                    {!isUser && msg.tool_calls && (
+                      <ToolTrace items={msg.tool_calls} />
+                    )}
+
+                    <div className="whitespace-pre-wrap">{msg.content}</div>
+
+                    {suggestedDishes.length > 0 && (
+                      <div className="mt-3 space-y-1.5">
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {suggestedDishes.map((dish) => (
+                            <div
+                              key={`${dish.dishId}-${dish.dishName}`}
+                              className="flex items-center gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-2"
+                            >
+                              <DishIllustration
+                                dishName={dish.dishName}
+                                cuisine={dish.cuisine}
+                                size="md"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-xs font-semibold text-slate-900">
+                                  {dish.quantity ? `${dish.quantity}x ` : ""}
+                                  {dish.dishName}
+                                </div>
+                                {dish.restaurantName && (
+                                  <div className="truncate text-[11px] text-slate-500">
+                                    {dish.restaurantName}
+                                  </div>
+                                )}
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                                  <span className="font-semibold text-slate-900">
+                                    ₹{dish.price}
+                                  </span>
+                                  {dish.vegType && (
+                                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] capitalize text-slate-600 ring-1 ring-slate-200">
+                                      {dish.vegType}
+                                    </span>
+                                  )}
+                                  {typeof dish.spiceLevel === "number" && (
+                                    <span className="text-[10px] text-slate-500">
+                                      spice {dish.spiceLevel}/5
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <p className="text-[10px] text-slate-400">
+                          Illustrative image
+                        </p>
+                      </div>
+                    )}
+
+                    {!isUser && msg.order && (
+                      <OrderTracker
+                        initialOrder={msg.order}
+                        onOrderChanged={onOrderChanged}
+                      />
+                    )}
+
+                    {!isUser && msg.metrics && (
+                      <div className="mt-2 flex flex-wrap gap-2 border-t border-slate-100 pt-1.5 text-[10px] text-slate-400">
+                        <span>{msg.metrics.tool_call_count} tool calls</span>
+                        <span>·</span>
+                        <span>{Math.round(msg.metrics.latency_ms)} ms</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Keyboard & mobile-accessible action bar under each message */}
+                  {(isUser || msg.content.trim().length > 0) && (
+                    <div
+                      className={`mt-1 flex items-center gap-1 text-[11px] text-slate-500 ${
+                        isUser ? "justify-end pr-1" : "justify-start pl-1"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(msg)}
+                        aria-label={
+                          isUser ? "Copy your message" : "Copy Genie reply"
+                        }
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-600" />
+                            <span className="font-medium text-emerald-700">
+                              Copied
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+
+                      {isUser && (
+                        <button
+                          type="button"
+                          disabled={streaming}
+                          onClick={() => startEdit(msg)}
+                          aria-label="Edit your message"
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          <span>Edit</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           );
         })}

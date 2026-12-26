@@ -241,6 +241,12 @@ export async function getChatSession(
 }
 
 export interface StreamCallbacks {
+  onUserMessage?: (payload: { id: string; content: string }) => void;
+  onEditNotice?: (payload: {
+    truncated_count: number;
+    placed_order_ids: string[];
+    notice: string | null;
+  }) => void;
   onToolCall: (tc: { name: string; arguments: Record<string, unknown> }) => void;
   onToolResult: (tr: ToolTraceItem) => void;
   onCartUpdate: (cart: CartSummary) => void;
@@ -257,23 +263,20 @@ export interface StreamCallbacks {
   onError: (msg: string) => void;
 }
 
-export async function sendChatMessageStream(
-  sessionId: string,
+async function consumeChatSSE(
+  url: string,
   content: string,
   callbacks: StreamCallbacks
 ): Promise<void> {
   const token = getStoredToken();
-  const res = await fetch(
-    `${API_BASE_URL}/api/chat/sessions/${sessionId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ content }),
-    }
-  );
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ content }),
+  });
 
   if (!res.ok || !res.body) {
     const errText = await res.text().catch(() => "Stream request failed");
@@ -301,7 +304,10 @@ export async function sendChatMessageStream(
         const rawJson = line.slice(6);
         try {
           const parsed = JSON.parse(rawJson);
-          if (currentEvent === "tool_call") callbacks.onToolCall(parsed);
+          if (currentEvent === "user_message") callbacks.onUserMessage?.(parsed);
+          else if (currentEvent === "edit_notice")
+            callbacks.onEditNotice?.(parsed);
+          else if (currentEvent === "tool_call") callbacks.onToolCall(parsed);
           else if (currentEvent === "tool_result") callbacks.onToolResult(parsed);
           else if (currentEvent === "cart_update" && parsed.cart)
             callbacks.onCartUpdate(parsed.cart);
@@ -317,6 +323,31 @@ export async function sendChatMessageStream(
       }
     }
   }
+}
+
+export async function sendChatMessageStream(
+  sessionId: string,
+  content: string,
+  callbacks: StreamCallbacks
+): Promise<void> {
+  return consumeChatSSE(
+    `${API_BASE_URL}/api/chat/sessions/${sessionId}/messages`,
+    content,
+    callbacks
+  );
+}
+
+export async function editChatMessageStream(
+  sessionId: string,
+  messageId: string,
+  content: string,
+  callbacks: StreamCallbacks
+): Promise<void> {
+  return consumeChatSSE(
+    `${API_BASE_URL}/api/chat/sessions/${sessionId}/messages/${messageId}/edit`,
+    content,
+    callbacks
+  );
 }
 
 export function subscribeOrderEvents(

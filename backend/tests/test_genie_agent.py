@@ -379,3 +379,200 @@ async def test_genie_high_value_requires_budget_override_and_two_separate_yes_tu
             assert tr4[0]["result"]["order"]["total_rupees"] == 3430
     finally:
         set_llm_provider_override(None)
+
+
+@pytest.mark.asyncio
+async def test_edit_message_rewinds_history_invalidates_confirmation_and_keeps_cart_and_placed_orders(
+    live_server_url: str,  # noqa: F811
+) -> None:
+    scripted = ScriptedLLMProvider(
+        [
+            # Turn 1: add D0001 and preview_order -> pending confirmation step 1
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="e1", name="add_to_cart", arguments={"dish_id": "D0001", "quantity": 1}
+                    )
+                ],
+                model="mock",
+            ),
+            LLMResponse(
+                text="",
+                tool_calls=[LLMToolCall(id="e2", name="preview_order", arguments={})],
+                model="mock",
+            ),
+            LLMResponse(text="Preview ready for 1x Mysore Masala Dosa (₹343). Reply 'yes'.", model="mock"),
+            # Turn 2: user says "wait, tell me the spice level" (non-confirmation)
+            LLMResponse(text="Its spice level is 4/5.", model="mock"),
+            # Edit Turn 2 -> "yes": LLM attempts place_order with old confirmation -> MUST BE BLOCKED!
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="e3", name="place_order", arguments={"confirmation_id": "stale_conf"}
+                    )
+                ],
+                model="mock",
+            ),
+            LLMResponse(
+                text="Your earlier confirmation was invalidated after editing. Let me re-preview.",
+                model="mock",
+            ),
+            # Turn 3: fresh preview_order so we can legitimately place an order
+            LLMResponse(
+                text="",
+                tool_calls=[LLMToolCall(id="e4", name="preview_order", arguments={})],
+                model="mock",
+            ),
+            LLMResponse(text="Fresh preview ready. Reply 'yes' to confirm.", model="mock"),
+            # Turn 4: user says "yes" -> places the real order
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="e5", name="place_order", arguments={"confirmation_id": "bound"}
+                    )
+                ],
+                model="mock",
+            ),
+            LLMResponse(text="Order placed!", model="mock"),
+            # Edit Turn 1 AFTER order was already placed -> keeps order & emits edit_notice
+            LLMResponse(text="Sure, looking for a fresh lunch option!", model="mock"),
+        ]
+    )
+    set_llm_provider_override(scripted)
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            tok = (
+                await http.post(
+                    f"{live_server_url}/api/eval/token",
+                    json={"diet": "veg", "allergens": [], "city": "Bengaluru"},
+                )
+            ).json()["token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            sess_id = (
+                await http.post(f"{live_server_url}/api/chat/sessions", json={}, headers=headers)
+            ).json()["id"]
+
+            # Turn 1: preview creates confirmation_id and puts D0001 in cart
+            r1 = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "order masala dosa"},
+                headers=headers,
+            )
+            ev1 = _parse_sse(r1.text)
+            msg1_id = next(d["id"] for e, d in ev1 if e == "user_message")
+            old_conf_id = next(
+                d["result"]["confirmation_id"]
+                for e, d in ev1
+                if e == "tool_result" and d["name"] == "preview_order"
+            )
+
+            # Turn 2: follow-up question
+            r2 = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "how spicy is it?"},
+                headers=headers,
+            )
+            ev2 = _parse_sse(r2.text)
+            msg2_id = next(d["id"] for e, d in ev2 if e == "user_message")
+            assistant2_id = next(d["message_id"] for e, d in ev2 if e == "done")
+
+            # Editing an assistant message must be rejected with 400
+            bad_edit = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages/{assistant2_id}/edit",
+                json={"content": "cannot edit assistant"},
+                headers=headers,
+            )
+            assert bad_edit.status_code == 400
+            assert bad_edit.json()["error_code"] == "INVALID_EDIT_TARGET"
+
+            # Edit Turn 2 into "yes": MUST invalidate pending confirmation & block place_order!
+            r_edit_yes = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages/{msg2_id}/edit",
+                json={"content": "yes"},
+                headers=headers,
+            )
+            assert r_edit_yes.status_code == 200
+            ev_edit = _parse_sse(r_edit_yes.text)
+            tr_edit = [d for e, d in ev_edit if e == "tool_result"]
+            assert tr_edit[0]["name"] == "place_order"
+            assert tr_edit[0]["ok"] is False
+            assert tr_edit[0]["error_code"] == "NO_PENDING_CONFIRMATION"
+
+            # Zero orders placed, old confirmation expired even via REST, cart stays untouched!
+            assert (await http.get(f"{live_server_url}/api/orders", headers=headers)).json() == []
+            rest_old = await http.post(
+                f"{live_server_url}/api/orders",
+                json={"confirmation_id": old_conf_id},
+                headers=headers,
+            )
+            assert rest_old.status_code == 410
+            assert rest_old.json()["error_code"] == "CONFIRMATION_EXPIRED"
+
+            cart_now = (await http.get(f"{live_server_url}/api/cart", headers=headers)).json()[
+                "cart"
+            ]
+            assert len(cart_now["items"]) == 1
+            assert cart_now["items"][0]["dish_id"] == "D0001"
+
+            # History check: Turn 2's old text ("how spicy is it?") was removed from DB history
+            sess_detail = (
+                await http.get(f"{live_server_url}/api/chat/sessions/{sess_id}", headers=headers)
+            ).json()
+            contents = [m["content"] for m in sess_detail["messages"]]
+            assert "how spicy is it?" not in contents
+            assert "Its spice level is 4/5." not in contents
+
+            # Now do a fresh preview + fresh "yes" to place a real order
+            await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "preview again"},
+                headers=headers,
+            )
+            await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "yes"},
+                headers=headers,
+            )
+            placed_orders = (
+                await http.get(f"{live_server_url}/api/orders", headers=headers)
+            ).json()
+            assert len(placed_orders) == 1
+            placed_id = placed_orders[0]["id"]
+
+            # Edit Turn 1 AFTER the order was placed:
+            # 1) removes later chat messages from agent history
+            # 2) emits edit_notice telling user placed orders cannot be undone
+            # 3) keeps the placed order intact in /api/orders!
+            r_edit_after = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages/{msg1_id}/edit",
+                json={"content": "order idli instead"},
+                headers=headers,
+            )
+            assert r_edit_after.status_code == 200
+            ev_after = _parse_sse(r_edit_after.text)
+            edit_notices = [d for e, d in ev_after if e == "edit_notice"]
+            assert len(edit_notices) == 1
+            assert placed_id in edit_notices[0]["placed_order_ids"]
+            assert "cannot be undone" in (edit_notices[0]["notice"] or "").lower()
+
+            # Placed order is still intact in Recent Orders
+            still_orders = (
+                await http.get(f"{live_server_url}/api/orders", headers=headers)
+            ).json()
+            assert len(still_orders) == 1
+            assert still_orders[0]["id"] == placed_id
+
+            # Agent history only has the new edited Turn 1 + its reply
+            sess_final = (
+                await http.get(f"{live_server_url}/api/chat/sessions/{sess_id}", headers=headers)
+            ).json()
+            assert [m["content"] for m in sess_final["messages"]] == [
+                "order idli instead",
+                "Sure, looking for a fresh lunch option!",
+            ]
+    finally:
+        set_llm_provider_override(None)

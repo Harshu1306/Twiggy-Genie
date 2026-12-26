@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Sparkles } from "lucide-react";
+import { Eye, EyeOff, Sparkles } from "lucide-react";
 import { ApiError, setStoredToken, signup } from "@/lib/api";
 import { CITIES, KNOWN_ALLERGENS, type DietType } from "@/lib/types";
 import { type SignupFieldErrors, validateSignupForm } from "@/lib/validation";
@@ -13,6 +13,7 @@ export default function SignupPage() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [city, setCity] = useState<string>("Bengaluru");
   const [address, setAddress] = useState("");
   const [diet, setDiet] = useState<DietType>("veg");
@@ -167,23 +168,43 @@ export default function SignupPage() {
               >
                 Password (min 8 characters)
               </label>
-              <input
-                id="signup-password"
-                type="password"
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  if (fieldErrors.password) {
-                    setFieldErrors((prev) => ({ ...prev, password: undefined }));
-                  }
-                }}
-                aria-invalid={!!fieldErrors.password}
-                className={`w-full rounded-xl border px-3 py-2 text-sm outline-none focus:border-orange-500 ${
-                  fieldErrors.password ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
-                }`}
-                placeholder="At least 8 characters"
-              />
+              <div className="relative">
+                <input
+                  id="signup-password"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (fieldErrors.password) {
+                      setFieldErrors((prev) => ({
+                        ...prev,
+                        password: undefined,
+                      }));
+                    }
+                  }}
+                  aria-invalid={!!fieldErrors.password}
+                  className={`w-full rounded-xl border py-2 pl-3 pr-10 text-sm outline-none focus:border-orange-500 ${
+                    fieldErrors.password
+                      ? "border-rose-400 bg-rose-50/30"
+                      : "border-slate-200"
+                  }`}
+                  placeholder="At least 8 characters"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  aria-pressed={showPassword}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
               {fieldErrors.password && (
                 <p role="alert" className="mt-1 text-xs text-rose-600">
                   {fieldErrors.password}

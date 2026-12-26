@@ -6,7 +6,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.agent.confirmation import (
@@ -18,7 +18,7 @@ from app.agent.confirmation import (
 from app.agent.llm import LLMProvider, get_llm_provider
 from app.agent.mcp_client import TwiggyMCPClient
 from app.db import get_session_factory
-from app.models import ChatMessage, ChatSession, User, utcnow
+from app.models import ChatMessage, ChatSession, Order, OrderConfirmation, User, utcnow
 from app.services import cart as cart_service
 from app.services.guardrails import canonicalize_allergens, tighten_diet, tighten_max_budget
 from app.services.preferences import build_preference_summary
@@ -173,13 +173,14 @@ async def run_genie_turn_sse(
         db.add(user_msg)
         chat_session.updated_at = utcnow()
         db.commit()
+        user_msg_id = str(user_msg.id)
 
         # Load prior conversation turns (user + assistant text) for multi-turn context.
         history_rows = list(
             db.scalars(
                 select(ChatMessage)
                 .where(ChatMessage.session_id == chat_session.id)
-                .order_by(ChatMessage.created_at.asc())
+                .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
             ).all()
         )
         llm_messages: list[dict[str, Any]] = []
@@ -199,6 +200,8 @@ async def run_genie_turn_sse(
         pending_conf_id = chat_session.pending_confirmation_id
         pending_conf_step = chat_session.pending_confirmation_step
         pending_budget_override = chat_session.pending_budget_override_needed
+
+    yield _format_sse("user_message", {"id": user_msg_id, "content": user_text})
 
     extracted = extract_chat_restrictions(user_text)
     user_confirmed = is_explicit_confirmation(user_text)
@@ -437,3 +440,139 @@ def create_chat_session(session: Session, user: User, title: str | None = None) 
     session.commit()
     session.refresh(cs)
     return cs
+
+
+def rewind_chat_for_edit(
+    session: Session,
+    user: User,
+    session_id: uuid.UUID,
+    message_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Remove a user message and all later messages, and invalidate any pending confirmation.
+
+    - Leaves the user's cart untouched (stays as-is until the new message changes it).
+    - Never modifies or cancels already-placed orders; returns any placed order IDs so
+      the UI can inform the user that those orders remain in Recent Orders.
+    - Clears session confirmation state AND expires all unconsumed OrderConfirmation rows
+      for this user so an edited old 'yes' can never place an order.
+    """
+    cs = session.scalar(
+        select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user.id)
+    )
+    if cs is None:
+        from app.services.errors import ServiceError
+
+        raise ServiceError("SESSION_NOT_FOUND", "Chat session not found.", 404)
+
+    all_msgs = list(
+        session.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == cs.id)
+            .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        ).all()
+    )
+    target_idx = next((idx for idx, m in enumerate(all_msgs) if m.id == message_id), None)
+    if target_idx is None:
+        from app.services.errors import ServiceError
+
+        raise ServiceError("MESSAGE_NOT_FOUND", "Chat message not found.", 404)
+
+    target_msg = all_msgs[target_idx]
+    if target_msg.role != "user":
+        from app.services.errors import ServiceError
+
+        raise ServiceError("INVALID_EDIT_TARGET", "Only user messages can be edited.", 400)
+
+    to_delete = all_msgs[target_idx:]
+    delete_ids = [m.id for m in to_delete]
+
+    # Collect any already-placed order IDs mentioned in truncated tool calls or placed since target.
+    placed_order_ids: list[str] = []
+    seen_order_ids: set[str] = set()
+    for m in to_delete:
+        for tc in m.tool_calls or []:
+            if tc.get("name") == "place_order" and tc.get("ok"):
+                order_obj = (tc.get("result") or {}).get("order") or {}
+                oid = order_obj.get("id")
+                if oid and oid not in seen_order_ids:
+                    seen_order_ids.add(oid)
+                    placed_order_ids.append(str(oid))
+
+    recent_orders = list(
+        session.scalars(
+            select(Order).where(
+                Order.user_id == user.id,
+                Order.placed_at >= target_msg.created_at,
+            )
+        ).all()
+    )
+    for ord_row in recent_orders:
+        if ord_row.id not in seen_order_ids:
+            seen_order_ids.add(ord_row.id)
+            placed_order_ids.append(ord_row.id)
+
+    # 1. Remove the target message and all later messages from the session history.
+    session.execute(delete(ChatMessage).where(ChatMessage.id.in_(delete_ids)))
+
+    # 2. Invalidate any pending confirmation in chat session AND expire unconsumed confirmations.
+    now = utcnow()
+    cs.pending_confirmation_id = None
+    cs.pending_confirmation_step = 0
+    cs.pending_budget_override_needed = False
+    cs.updated_at = now
+
+    session.execute(
+        update(OrderConfirmation)
+        .where(
+            OrderConfirmation.user_id == user.id,
+            OrderConfirmation.consumed_at.is_(None),
+            OrderConfirmation.expires_at > now,
+        )
+        .values(expires_at=now)
+    )
+
+    session.commit()
+
+    notice = (
+        "Already-placed orders cannot be undone by editing and remain in Recent Orders. "
+        if placed_order_ids
+        else ""
+    )
+    return {
+        "truncated_count": len(delete_ids),
+        "placed_order_ids": placed_order_ids,
+        "notice": notice.strip() or None,
+    }
+
+
+async def run_edited_genie_turn_sse(
+    *,
+    session_id: uuid.UUID,
+    message_id: uuid.UUID,
+    user_id: uuid.UUID,
+    new_text: str,
+    bearer_token: str,
+    mcp_url: str,
+    llm_provider: LLMProvider | None = None,
+) -> AsyncIterator[str]:
+    """Rewind history from message_id, emit edit_notice, and run the edited prompt as a new turn."""
+    with get_session_factory()() as db:
+        user = db.get(User, user_id)
+        if user is None:
+            yield _format_sse("error", {"message": "User not found."})
+            return
+        rewind_info = rewind_chat_for_edit(db, user, session_id, message_id)
+        cart_summary = cart_service.view_cart(db, user)
+
+    yield _format_sse("edit_notice", rewind_info)
+    yield _format_sse("cart_update", {"cart": cart_summary.model_dump(mode="json")})
+
+    async for chunk in run_genie_turn_sse(
+        session_id=session_id,
+        user_id=user_id,
+        user_text=new_text,
+        bearer_token=bearer_token,
+        mcp_url=mcp_url,
+        llm_provider=llm_provider,
+    ):
+        yield chunk

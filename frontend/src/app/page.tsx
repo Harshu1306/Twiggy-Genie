@@ -18,11 +18,13 @@ import {
   clearCart,
   clearStoredToken,
   createChatSession,
+  editChatMessageStream,
   getCart,
   getProfile,
   getStoredToken,
   listOrders,
   sendChatMessageStream,
+  type StreamCallbacks,
   updateCartItemQty,
 } from "@/lib/api";
 import type {
@@ -44,6 +46,7 @@ export default function HomePage() {
   const [cartBusy, setCartBusy] = useState(false);
   const [pendingConfirmationStep, setPendingConfirmationStep] = useState(0);
   const [pendingBudgetOverride, setPendingBudgetOverride] = useState(false);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
   const [cuisineByRestaurantId, setCuisineByRestaurantId] = useState<
     Record<string, string>
   >({});
@@ -82,6 +85,7 @@ export default function HomePage() {
     setMessages([]);
     setPendingConfirmationStep(0);
     setPendingBudgetOverride(false);
+    setEditNotice(null);
   }
 
   async function handleUpdateQty(dishId: string, qty: number) {
@@ -117,20 +121,24 @@ export default function HomePage() {
     });
   }
 
-  async function handleSend(text: string) {
-    if (!sessionId || streaming) return;
-
-    const userMsgId = `u-${Date.now()}`;
-    const assistantMsgId = `a-${Date.now()}`;
-
-    setMessages((prev) => [
-      ...prev,
-      { id: userMsgId, role: "user", content: text },
-      { id: assistantMsgId, role: "assistant", content: "", tool_calls: [] },
-    ]);
-    setStreaming(true);
-
-    await sendChatMessageStream(sessionId, text, {
+  function buildStreamCallbacks(
+    tempUserMsgId: string,
+    assistantMsgId: string
+  ): StreamCallbacks {
+    return {
+      onUserMessage(payload) {
+        if (!payload.id) return;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === tempUserMsgId ? { ...m, id: payload.id } : m
+          )
+        );
+      },
+      onEditNotice(payload) {
+        if (payload.notice) {
+          setEditNotice(payload.notice);
+        }
+      },
       onToolCall(tc) {
         setMessages((prev) =>
           prev.map((m) =>
@@ -209,6 +217,7 @@ export default function HomePage() {
             m.id === assistantMsgId
               ? {
                   ...m,
+                  id: payload.message_id || m.id,
                   content: payload.content || m.content,
                   tool_calls: payload.tool_calls || m.tool_calls,
                   metrics: payload.metrics,
@@ -228,7 +237,65 @@ export default function HomePage() {
         );
         setStreaming(false);
       },
-    });
+    };
+  }
+
+  async function handleSend(text: string) {
+    if (!sessionId || streaming) return;
+
+    const userMsgId = `u-${Date.now()}`;
+    const assistantMsgId = `a-${Date.now()}`;
+
+    setMessages((prev) => [
+      ...prev,
+      { id: userMsgId, role: "user", content: text },
+      { id: assistantMsgId, role: "assistant", content: "", tool_calls: [] },
+    ]);
+    setStreaming(true);
+
+    await sendChatMessageStream(
+      sessionId,
+      text,
+      buildStreamCallbacks(userMsgId, assistantMsgId)
+    );
+  }
+
+  async function handleEditMessage(messageId: string, newText: string) {
+    if (!sessionId || streaming) return;
+
+    const targetIdx = messages.findIndex((m) => m.id === messageId);
+    if (targetIdx === -1) return;
+
+    const truncatedSlice = messages.slice(targetIdx);
+    const hadPlacedOrders = truncatedSlice.some((m) => !!m.order);
+    if (hadPlacedOrders) {
+      setEditNotice(
+        "Already-placed orders cannot be undone by editing and remain in Recent Orders."
+      );
+    } else {
+      setEditNotice(null);
+    }
+
+    const tempUserMsgId = `u-edit-${Date.now()}`;
+    const assistantMsgId = `a-edit-${Date.now()}`;
+
+    // Remove the edited message and all later messages from the chat view;
+    // keep the Live Cart and Recent Orders intact, and clear pending confirmations.
+    setMessages((prev) => [
+      ...prev.slice(0, targetIdx),
+      { id: tempUserMsgId, role: "user", content: newText },
+      { id: assistantMsgId, role: "assistant", content: "", tool_calls: [] },
+    ]);
+    setPendingConfirmationStep(0);
+    setPendingBudgetOverride(false);
+    setStreaming(true);
+
+    await editChatMessageStream(
+      sessionId,
+      messageId,
+      newText,
+      buildStreamCallbacks(tempUserMsgId, assistantMsgId)
+    );
   }
 
   function handlePreferencesSaved(updated: ProfileUpdateResponse) {
@@ -328,7 +395,10 @@ export default function HomePage() {
             streaming={streaming}
             pendingConfirmationStep={pendingConfirmationStep}
             pendingBudgetOverride={pendingBudgetOverride}
+            editNotice={editNotice}
+            onDismissEditNotice={() => setEditNotice(null)}
             onSend={handleSend}
+            onEditMessage={handleEditMessage}
             onOrderChanged={handleOrderChanged}
           />
         </section>
