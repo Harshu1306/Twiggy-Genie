@@ -2,14 +2,29 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 DietType = Literal["veg", "jain", "eggetarian", "nonveg"]
 
 
+def _reject_non_whole_budget(value: object) -> object:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (bool, float)):
+        raise ValueError("Budget must be a whole number above 0.")  # noqa: TRY004
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not cleaned.isdigit() or int(cleaned) <= 0:
+            raise ValueError("Budget must be a whole number above 0.")
+        return int(cleaned)
+    return value
+
+
 class SignupRequest(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
     name: str = Field(min_length=1, max_length=120)
     city: str = Field(min_length=1, max_length=64)
     address: str | None = Field(default=None, max_length=500)
@@ -19,10 +34,38 @@ class SignupRequest(BaseModel):
     allergens: list[str] = Field(default_factory=list)
     default_budget: int | None = Field(default=None, gt=0)
 
+    @field_validator("password")
+    @classmethod
+    def _password_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password is required.")
+        if len(value) < 8:
+            raise ValueError("Password must be at least 8 characters.")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Name is required.")
+        return value
+
+    @field_validator("default_budget", mode="before")
+    @classmethod
+    def _budget_whole_positive(cls, value: object) -> object:
+        return _reject_non_whole_budget(value)
+
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def _password_required(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password is required.")
+        return value
 
 
 class EvalTokenRequest(BaseModel):
@@ -32,6 +75,11 @@ class EvalTokenRequest(BaseModel):
     allergens: list[str] = Field(default_factory=list)
     city: str = Field(min_length=1, max_length=64)
     budget: int | None = Field(default=None, gt=0)
+
+    @field_validator("budget", mode="before")
+    @classmethod
+    def _budget_whole_positive(cls, value: object) -> object:
+        return _reject_non_whole_budget(value)
 
 
 class EvalTokenResponse(BaseModel):
@@ -48,6 +96,11 @@ class ProfileUpdateRequest(BaseModel):
     allergens: list[str] | None = None
     default_budget: int | None = Field(default=None, gt=0)
     clear_default_budget: bool = False
+
+    @field_validator("default_budget", mode="before")
+    @classmethod
+    def _budget_whole_positive(cls, value: object) -> object:
+        return _reject_non_whole_budget(value)
 
 
 class UserProfileOut(BaseModel):

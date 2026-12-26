@@ -146,3 +146,125 @@ def test_profile_update_bumps_version_and_token_revocation(client: TestClient) -
     # Missing auth header rejected
     no_auth = client.get("/api/profile")
     assert no_auth.status_code == 401
+
+
+def test_signup_validation_invalid_cases(client: TestClient) -> None:
+    base = {
+        "email": "valid@example.com",
+        "password": "password123",
+        "name": "Valid User",
+        "city": "Bengaluru",
+        "diet": "veg",
+        "allergens": [],
+    }
+
+    # Missing or invalid email
+    for bad_email in ("", "   ", "not-an-email", "user@localhost", "user@.com"):
+        r = client.post("/api/auth/signup", json={**base, "email": bad_email})
+        assert r.status_code == 422, f"Expected 422 for email={bad_email!r}, got {r.status_code}"
+
+    # Missing, blank, or short (< 8 chars) password
+    for bad_pw in ("", "        ", "short7!", "1234567"):
+        r = client.post("/api/auth/signup", json={**base, "password": bad_pw})
+        assert r.status_code == 422, f"Expected 422 for password={bad_pw!r}, got {r.status_code}"
+
+    # Blank name
+    r_name = client.post("/api/auth/signup", json={**base, "name": "   "})
+    assert r_name.status_code == 422
+
+    # Invalid default_budget (0, negative, decimal, bool, non-numeric)
+    for bad_budget in (0, -50, 12.5, True, "abc", "0", "-10", "99.9"):
+        r = client.post("/api/auth/signup", json={**base, "default_budget": bad_budget})
+        assert r.status_code == 422, f"Expected 422 for budget={bad_budget!r}, got {r.status_code}"
+
+    # Valid signup succeeds with 8-char password
+    ok = client.post("/api/auth/signup", json={**base, "password": "eight123"})
+    assert ok.status_code == 201, ok.text
+
+    # Duplicate email returns 409 with friendly message
+    dup = client.post("/api/auth/signup", json={**base, "password": "eight123"})
+    assert dup.status_code == 409
+    assert dup.json()["error_code"] == "EMAIL_EXISTS"
+    assert "already exists" in dup.json()["message"].lower()
+
+
+def test_login_validation_and_uniform_error_message(client: TestClient) -> None:
+    # Seed a valid user
+    signup_resp = client.post(
+        "/api/auth/signup",
+        json={
+            "email": "realuser@example.com",
+            "password": "correct-password-1",
+            "name": "Real User",
+            "city": "Mumbai",
+        },
+    )
+    assert signup_resp.status_code == 201
+
+    # Invalid email or blank password rejected with 422
+    assert (
+        client.post("/api/auth/login", json={"email": "bad-email", "password": "abc"}).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/auth/login", json={"email": "realuser@example.com", "password": "   "}
+        ).status_code
+        == 422
+    )
+
+    # Wrong password vs nonexistent email must return the EXACT same message
+    wrong_pw = client.post(
+        "/api/auth/login",
+        json={"email": "realuser@example.com", "password": "wrong-password"},
+    )
+    unknown_email = client.post(
+        "/api/auth/login",
+        json={"email": "nobody@example.com", "password": "wrong-password"},
+    )
+    assert wrong_pw.status_code == 401
+    assert unknown_email.status_code == 401
+    assert wrong_pw.json()["error_code"] == "INVALID_CREDENTIALS"
+    assert unknown_email.json()["error_code"] == "INVALID_CREDENTIALS"
+    assert wrong_pw.json()["message"] == "Incorrect email or password"
+    assert unknown_email.json()["message"] == "Incorrect email or password"
+
+
+def test_eval_token_budget_validation_preserves_contract(client: TestClient) -> None:
+    # Invalid budgets rejected (must be whole number > 0 when provided)
+    for bad_budget in (0, -100, 12.5, True, "abc", "0", "-5", "10.5"):
+        r = client.post(
+            "/api/eval/token",
+            json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": bad_budget},
+        )
+        assert r.status_code == 422, f"Expected 422 for eval budget={bad_budget!r}"
+
+    # Contract untouched: optional budget omitted or valid integer both return {"token": "..."}
+    r_no_budget = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru"},
+    )
+    assert r_no_budget.status_code == 200
+    assert list(r_no_budget.json().keys()) == ["token"]
+
+    r_valid_budget = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+    )
+    assert r_valid_budget.status_code == 200
+    assert list(r_valid_budget.json().keys()) == ["token"]
+
+
+def test_protected_endpoints_reject_missing_and_invalid_sessions(client: TestClient) -> None:
+    protected = [
+        ("GET", "/api/profile"),
+        ("GET", "/api/cart"),
+        ("GET", "/api/orders"),
+        ("GET", "/api/chat/sessions"),
+    ]
+    for method, path in protected:
+        r_missing = client.request(method, path)
+        assert r_missing.status_code == 401
+        r_invalid = client.request(method, path, headers=auth_headers("twg_invalid_token"))
+        assert r_invalid.status_code == 401
+

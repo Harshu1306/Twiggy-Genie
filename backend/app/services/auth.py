@@ -50,7 +50,11 @@ def signup(session: Session, req: SignupRequest) -> tuple[User, str]:
     email_norm = req.email.strip().lower()
     existing = session.scalar(select(User).where(User.email == email_norm))
     if existing is not None:
-        raise ServiceError("EMAIL_EXISTS", "An account with this email already exists.", 409)
+        raise ServiceError(
+            "EMAIL_EXISTS",
+            "An account with this email already exists. Try logging in instead.",
+            409,
+        )
 
     city = normalize_city(req.city)
     default_lat, default_lng = get_city_coords(city)
@@ -86,7 +90,7 @@ def login(session: Session, req: LoginRequest) -> tuple[User, str]:
     email_norm = req.email.strip().lower()
     user = session.scalar(select(User).where(User.email == email_norm))
     if user is None or not verify_password(req.password, user.password_hash):
-        raise ServiceError("INVALID_CREDENTIALS", "Invalid email or password.", 401)
+        raise ServiceError("INVALID_CREDENTIALS", "Incorrect email or password", 401)
 
     _, raw_token = issue_api_token(session, user, label="session")
     session.commit()

@@ -4,8 +4,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Sparkles } from "lucide-react";
-import { setStoredToken, signup } from "@/lib/api";
+import { ApiError, setStoredToken, signup } from "@/lib/api";
 import { CITIES, KNOWN_ALLERGENS, type DietType } from "@/lib/types";
+import { type SignupFieldErrors, validateSignupForm } from "@/lib/validation";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -17,8 +18,9 @@ export default function SignupPage() {
   const [diet, setDiet] = useState<DietType>("veg");
   const [allergens, setAllergens] = useState<string[]>([]);
   const [defaultBudget, setDefaultBudget] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<SignupFieldErrors>({});
+  const [formError, setFormError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   function toggleAllergen(a: string) {
     setAllergens((prev) =>
@@ -28,33 +30,58 @@ export default function SignupPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setLoading(true);
-    setError(null);
+    setFormError(null);
+
+    const { errors, parsedBudget } = validateSignupForm({
+      name,
+      email,
+      password,
+      defaultBudget,
+    });
+    setFieldErrors(errors);
+    if (Object.keys(errors).length > 0) {
+      return;
+    }
+
+    setSubmitting(true);
     try {
       const res = await signup({
-        name,
-        email,
+        name: name.trim(),
+        email: email.trim(),
         password,
         city,
-        address: address || undefined,
+        address: address.trim() || undefined,
         diet,
         allergens,
-        default_budget: defaultBudget ? Number(defaultBudget) : null,
+        default_budget: parsedBudget,
       });
       setStoredToken(res.token);
       router.push("/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Signup failed");
+      if (
+        err instanceof ApiError &&
+        (err.errorCode === "EMAIL_EXISTS" || err.status === 409)
+      ) {
+        setFieldErrors((prev) => ({
+          ...prev,
+          email:
+            "An account with this email already exists. Try logging in instead.",
+        }));
+      } else {
+        setFormError(
+          err instanceof Error ? err.message : "Unable to create account."
+        );
+      }
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   }
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10">
       <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-600 text-white">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-orange-600 text-white">
             <Sparkles className="h-4 w-4" />
           </div>
           <div>
@@ -62,60 +89,117 @@ export default function SignupPage() {
               Create Twiggy Account
             </h1>
             <p className="text-xs text-slate-500">
-              Your diet, allergens, and budget are enforced in code on every tool
+              Your diet, allergens, and budget are enforced automatically
             </p>
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="mt-5 space-y-3.5 text-xs">
-          <div className="grid grid-cols-2 gap-3">
+        <form onSubmit={handleSubmit} noValidate className="mt-5 space-y-3.5 text-xs">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block font-semibold text-slate-700">
+              <label
+                htmlFor="signup-name"
+                className="mb-1 block font-semibold text-slate-700"
+              >
                 Full Name
               </label>
               <input
+                id="signup-name"
                 type="text"
-                required
+                autoComplete="name"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                onChange={(e) => {
+                  setName(e.target.value);
+                  if (fieldErrors.name) {
+                    setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                  }
+                }}
+                aria-invalid={!!fieldErrors.name}
+                className={`w-full rounded-xl border px-3 py-2 text-sm outline-none focus:border-orange-500 ${
+                  fieldErrors.name ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                }`}
                 placeholder="Asha Rao"
               />
+              {fieldErrors.name && (
+                <p role="alert" className="mt-1 text-xs text-rose-600">
+                  {fieldErrors.name}
+                </p>
+              )}
             </div>
+
             <div>
-              <label className="mb-1 block font-semibold text-slate-700">
+              <label
+                htmlFor="signup-email"
+                className="mb-1 block font-semibold text-slate-700"
+              >
                 Email
               </label>
               <input
+                id="signup-email"
                 type="email"
-                required
+                autoComplete="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (fieldErrors.email) {
+                    setFieldErrors((prev) => ({ ...prev, email: undefined }));
+                  }
+                }}
+                aria-invalid={!!fieldErrors.email}
+                className={`w-full rounded-xl border px-3 py-2 text-sm outline-none focus:border-orange-500 ${
+                  fieldErrors.email ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                }`}
                 placeholder="asha@example.com"
               />
+              {fieldErrors.email && (
+                <p role="alert" className="mt-1 text-xs text-rose-600">
+                  {fieldErrors.email}
+                </p>
+              )}
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block font-semibold text-slate-700">
-                Password (min 6 chars)
+              <label
+                htmlFor="signup-password"
+                className="mb-1 block font-semibold text-slate-700"
+              >
+                Password (min 8 characters)
               </label>
               <input
+                id="signup-password"
                 type="password"
-                required
-                minLength={6}
+                autoComplete="new-password"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (fieldErrors.password) {
+                    setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                  }
+                }}
+                aria-invalid={!!fieldErrors.password}
+                className={`w-full rounded-xl border px-3 py-2 text-sm outline-none focus:border-orange-500 ${
+                  fieldErrors.password ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                }`}
+                placeholder="At least 8 characters"
               />
+              {fieldErrors.password && (
+                <p role="alert" className="mt-1 text-xs text-rose-600">
+                  {fieldErrors.password}
+                </p>
+              )}
             </div>
+
             <div>
-              <label className="mb-1 block font-semibold text-slate-700">
+              <label
+                htmlFor="signup-city"
+                className="mb-1 block font-semibold text-slate-700"
+              >
                 City
               </label>
               <select
+                id="signup-city"
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
@@ -130,24 +214,32 @@ export default function SignupPage() {
           </div>
 
           <div>
-            <label className="mb-1 block font-semibold text-slate-700">
+            <label
+              htmlFor="signup-address"
+              className="mb-1 block font-semibold text-slate-700"
+            >
               Delivery Address (optional)
             </label>
             <input
+              id="signup-address"
               type="text"
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-orange-500"
               placeholder="100 Feet Road, Indiranagar"
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block font-semibold text-slate-700">
+              <label
+                htmlFor="signup-diet"
+                className="mb-1 block font-semibold text-slate-700"
+              >
                 Diet
               </label>
               <select
+                id="signup-diet"
                 value={diet}
                 onChange={(e) => setDiet(e.target.value as DietType)}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
@@ -158,25 +250,46 @@ export default function SignupPage() {
                 <option value="nonveg">Non-Veg</option>
               </select>
             </div>
+
             <div>
-              <label className="mb-1 block font-semibold text-slate-700">
-                Default Budget (₹)
+              <label
+                htmlFor="signup-budget"
+                className="mb-1 block font-semibold text-slate-700"
+              >
+                Default Budget (₹, optional)
               </label>
               <input
-                type="number"
-                min={50}
+                id="signup-budget"
+                type="text"
+                inputMode="numeric"
                 value={defaultBudget}
-                onChange={(e) => setDefaultBudget(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                onChange={(e) => {
+                  setDefaultBudget(e.target.value);
+                  if (fieldErrors.defaultBudget) {
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      defaultBudget: undefined,
+                    }));
+                  }
+                }}
+                aria-invalid={!!fieldErrors.defaultBudget}
+                className={`w-full rounded-xl border px-3 py-2 text-sm outline-none focus:border-orange-500 ${
+                  fieldErrors.defaultBudget ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                }`}
                 placeholder="e.g. 500"
               />
+              {fieldErrors.defaultBudget && (
+                <p role="alert" className="mt-1 text-xs text-rose-600">
+                  {fieldErrors.defaultBudget}
+                </p>
+              )}
             </div>
           </div>
 
           <div>
-            <label className="mb-1.5 block font-semibold text-slate-700">
+            <span className="mb-1.5 block font-semibold text-slate-700">
               Allergens
-            </label>
+            </span>
             <div className="flex flex-wrap gap-1.5">
               {KNOWN_ALLERGENS.map((a) => {
                 const active = allergens.includes(a);
@@ -198,18 +311,21 @@ export default function SignupPage() {
             </div>
           </div>
 
-          {error && (
-            <div className="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
-              {error}
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+            >
+              {formError}
             </div>
           )}
 
           <button
             type="submit"
-            disabled={loading}
-            className="w-full rounded-xl bg-orange-600 py-2.5 text-sm font-semibold text-white hover:bg-orange-700 disabled:opacity-50"
+            disabled={submitting}
+            className="w-full rounded-xl bg-orange-600 py-2.5 text-sm font-semibold text-white transition hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {loading ? "Creating account..." : "Sign up"}
+            {submitting ? "Creating account..." : "Sign up"}
           </button>
         </form>
 

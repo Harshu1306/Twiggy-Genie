@@ -30,6 +30,45 @@ export function clearStoredToken(): void {
   window.localStorage.removeItem(TOKEN_STORAGE_KEY);
 }
 
+export class ApiError extends Error {
+  status: number;
+  errorCode: string | null;
+
+  constructor(message: string, status: number, errorCode: string | null = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.errorCode = errorCode;
+  }
+}
+
+function extractApiErrorMessage(data: unknown, status: number): {
+  message: string;
+  errorCode: string | null;
+} {
+  if (data && typeof data === "object") {
+    const obj = data as Record<string, unknown>;
+    const errorCode =
+      typeof obj.error_code === "string" ? obj.error_code : null;
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return { message: obj.message, errorCode };
+    }
+    if (typeof obj.detail === "string" && obj.detail.trim()) {
+      return { message: obj.detail, errorCode };
+    }
+    if (Array.isArray(obj.detail) && obj.detail.length > 0) {
+      const first = obj.detail[0] as Record<string, unknown>;
+      if (typeof first?.msg === "string") {
+        return {
+          message: first.msg.replace(/^Value error,\s*/i, ""),
+          errorCode,
+        };
+      }
+    }
+  }
+  return { message: `Request failed with status ${status}`, errorCode: null };
+}
+
 async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
@@ -57,10 +96,8 @@ async function apiFetch<T>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg =
-      (data && (data.message || data.detail)) ||
-      `Request failed with status ${res.status}`;
-    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    const { message, errorCode } = extractApiErrorMessage(data, res.status);
+    throw new ApiError(message, res.status, errorCode);
   }
   return data as T;
 }

@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { ArrowLeft, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
 import {
   API_BASE_URL,
+  clearStoredToken,
   createToken,
   getProfile,
   getStoredToken,
@@ -13,6 +14,7 @@ import {
   revokeToken,
   updateProfile,
 } from "@/lib/api";
+import { validateOptionalWholeBudget } from "@/lib/validation";
 import {
   CITIES,
   KNOWN_ALLERGENS,
@@ -54,7 +56,10 @@ export default function ProfilePage() {
         setDefaultBudget(p.default_budget ? String(p.default_budget) : "");
         setTokens(t);
       })
-      .catch(() => router.replace("/login"));
+      .catch(() => {
+        clearStoredToken();
+        router.replace("/login");
+      });
   }, [router]);
 
   function toggleAllergen(a: string) {
@@ -68,6 +73,12 @@ export default function ProfilePage() {
     setSaving(true);
     setSavedMsg(null);
     setError(null);
+    const budgetCheck = validateOptionalWholeBudget(defaultBudget);
+    if (budgetCheck.error) {
+      setError(budgetCheck.error);
+      setSaving(false);
+      return;
+    }
     try {
       const updated = await updateProfile({
         name,
@@ -75,8 +86,8 @@ export default function ProfilePage() {
         address,
         diet,
         allergens,
-        default_budget: defaultBudget ? Number(defaultBudget) : undefined,
-        clear_default_budget: !defaultBudget,
+        default_budget: budgetCheck.value ?? undefined,
+        clear_default_budget: budgetCheck.value === null,
       });
       setProfile(updated);
       setSavedMsg("Profile saved (pending confirmations invalidated).");
