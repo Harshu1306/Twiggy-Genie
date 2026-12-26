@@ -507,39 +507,65 @@ export function subscribeOrderEvents(
   const token = getStoredToken();
 
   (async () => {
-    try {
-      const res = await fetch(
-        `${API_BASE_URL}/api/orders/${orderId}/events?poll_interval=1.0`,
-        {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          signal: controller.signal,
-        }
-      );
-      if (!res.ok || !res.body) return;
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const rawLine of lines) {
-          const line = rawLine.trimEnd();
-          if (line.startsWith("data: ")) {
-            try {
-              const order = JSON.parse(line.slice(6)) as OrderSummary;
-              onOrder(order);
-            } catch {
-              // ignore
+    let terminal = false;
+    let attempts = 0;
+    const maxAttempts = 20;
+
+    while (!controller.signal.aborted && !terminal && attempts < maxAttempts) {
+      attempts += 1;
+      try {
+        const res = await fetch(
+          `${API_BASE_URL}/api/orders/${orderId}/events?poll_interval=1.0`,
+          {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            signal: controller.signal,
+          }
+        );
+        if (!res.ok || !res.body) {
+          if (res.status === 401 || res.status === 403 || res.status === 404) {
+            break;
+          }
+        } else {
+          attempts = 0;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() ?? "";
+            for (const rawLine of lines) {
+              const line = rawLine.trimEnd();
+              if (line.startsWith("data: ")) {
+                try {
+                  const order = JSON.parse(line.slice(6)) as OrderSummary;
+                  onOrder(order);
+                  if (
+                    order.status === "DELIVERED" ||
+                    order.status === "CANCELLED"
+                  ) {
+                    terminal = true;
+                  }
+                } catch {
+                  // ignore malformed event chunks
+                }
+              }
             }
           }
         }
+      } catch {
+        if (controller.signal.aborted) break;
       }
+
+      if (!terminal && !controller.signal.aborted) {
+        await new Promise((resolve) => globalThis.setTimeout(resolve, 1500));
+      }
+    }
+
+    if (!controller.signal.aborted) {
       onDone?.();
-    } catch {
-      // Aborted or closed
     }
   })();
 

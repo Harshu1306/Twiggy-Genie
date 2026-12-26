@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import time
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from fastapi.responses import StreamingResponse
@@ -105,12 +107,23 @@ async def order_events_sse(
     async def event_stream():
         last_status: str | None = None
         current = initial
+        started = time.monotonic()
+        last_emit = started
+        # Close cleanly before Vercel Hobby's 300s hard cap so clients reconnect seamlessly.
+        max_stream_sec = 240.0 if os.environ.get("VERCEL") == "1" else None
         while True:
+            now = time.monotonic()
             if current.status != last_status:
                 payload = json.dumps(current.model_dump(mode="json"))
                 yield f"event: order_status\ndata: {payload}\n\n"
                 last_status = current.status
+                last_emit = now
+            elif now - last_emit >= 15.0:
+                yield ": keepalive\n\n"
+                last_emit = now
             if current.status in ("DELIVERED", "CANCELLED"):
+                break
+            if max_stream_sec is not None and (now - started) >= max_stream_sec:
                 break
             await asyncio.sleep(poll_interval)
             with get_session_factory()() as poll_db:
@@ -119,4 +132,11 @@ async def order_events_sse(
                     break
                 current = order_service.track_order(poll_db, fresh_user, order_id)
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

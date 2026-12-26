@@ -18,7 +18,7 @@ def get_url() -> str:
     url = config.get_main_option("sqlalchemy.url")
     if url:
         return normalize_database_url(url)
-    return get_settings().normalized_database_url
+    return get_settings().normalized_direct_database_url
 
 
 def run_migrations_offline() -> None:

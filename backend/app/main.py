@@ -14,7 +14,7 @@ from app.api.catalog import router as catalog_router
 from app.api.chat import router as chat_router
 from app.api.orders import router as orders_router
 from app.config import get_settings
-from app.db import get_engine
+from app.db import dispose_engine, get_engine
 from app.mcp_server.server import create_mcp_server
 from app.services.errors import ServiceError
 
@@ -37,8 +37,11 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        async with mcp_server.session_manager.run():
-            yield
+        try:
+            async with mcp_server.session_manager.run():
+                yield
+        finally:
+            dispose_engine()
 
     app = FastAPI(
         title="Twiggy Genie Commerce & MCP Backend",

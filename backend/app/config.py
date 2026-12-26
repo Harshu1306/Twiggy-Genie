@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     )
 
     database_url: str = f"sqlite:///{DEFAULT_SQLITE_PATH.as_posix()}"
+    direct_database_url: str = ""
+    db_use_null_pool: bool | None = None
     app_env: str = "development"
     backend_base_url: str = "http://127.0.0.1:8000"
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:6274,http://127.0.0.1:6274"
@@ -46,6 +48,11 @@ class Settings(BaseSettings):
     @property
     def normalized_database_url(self) -> str:
         return normalize_database_url(self.database_url)
+
+    @property
+    def normalized_direct_database_url(self) -> str:
+        raw = self.direct_database_url.strip() or self.database_url
+        return normalize_database_url(raw)
 
     @property
     def parsed_sim_offsets(self) -> tuple[int, int, int, int]:

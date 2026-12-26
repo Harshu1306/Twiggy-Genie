@@ -32,7 +32,26 @@ def _resolve_self_mcp_url(request: Request) -> str:
     if host in ("127.0.0.1", "localhost"):
         port = request.url.port or 8000
         return f"http://127.0.0.1:{port}/mcp"
-    return f"{get_settings().backend_base_url.rstrip('/')}/mcp"
+
+    configured = get_settings().backend_base_url.strip().rstrip("/")
+    if configured and not any(
+        configured.startswith(prefix)
+        for prefix in ("http://127.0.0.1", "http://localhost", "https://127.0.0.1")
+    ):
+        return f"{configured}/mcp"
+
+    # On Vercel / reverse-proxied hosts, derive our public origin from forwarded headers.
+    fwd_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(
+        ","
+    )[0].strip()
+    fwd_host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+    ).split(",")[0].strip()
+    if fwd_host:
+        return f"{fwd_proto}://{fwd_host}/mcp"
+    return f"{configured}/mcp"
 
 
 @router.post(
