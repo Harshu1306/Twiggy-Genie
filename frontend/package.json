@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --experimental-strip-types --test src/lib/validation.test.ts src/lib/preferences.test.ts"
+    "test": "node --experimental-strip-types --test src/lib/validation.test.ts src/lib/preferences.test.ts src/lib/toolTraceSummary.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",
