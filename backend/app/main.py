@@ -1,7 +1,11 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.routing import Route
 
 from app.api.auth import router as auth_router
 from app.api.cart import router as cart_router
@@ -9,14 +13,23 @@ from app.api.catalog import router as catalog_router
 from app.api.orders import router as orders_router
 from app.config import get_settings
 from app.db import get_engine
+from app.mcp_server.server import create_mcp_server
 from app.services.errors import ServiceError
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    mcp_server, authed_mcp_asgi = create_mcp_server()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        async with mcp_server.session_manager.run():
+            yield
+
     app = FastAPI(
         title="Twiggy Genie Commerce & MCP Backend",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -25,6 +38,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version"],
     )
 
     @app.exception_handler(ServiceError)
@@ -47,6 +61,14 @@ def create_app() -> FastAPI:
     app.include_router(catalog_router)
     app.include_router(cart_router)
     app.include_router(orders_router)
+
+    # Mount Streamable HTTP MCP at /mcp (and /mcp/) with zero 307 redirects.
+    app.router.routes.append(
+        Route("/mcp", endpoint=authed_mcp_asgi, methods=["GET", "POST", "DELETE", "OPTIONS"])
+    )
+    app.router.routes.append(
+        Route("/mcp/", endpoint=authed_mcp_asgi, methods=["GET", "POST", "DELETE", "OPTIONS"])
+    )
 
     return app
 

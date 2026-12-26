@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     database_url: str = f"sqlite:///{DEFAULT_SQLITE_PATH.as_posix()}"
     app_env: str = "development"
     backend_base_url: str = "http://127.0.0.1:8000"
-    cors_origins: str = "http://localhost:3000"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:6274,http://127.0.0.1:6274"
 
     # Order simulator transition offsets in seconds from PLACED:
     # ACCEPTED, PREPARING, OUT_FOR_DELIVERY, DELIVERED
