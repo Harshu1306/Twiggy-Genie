@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import socket
 import statistics
 import sys
@@ -90,6 +91,7 @@ def _parse_sse(raw_text: str) -> dict[str, Any]:
     return {
         "content": done_payload.get("content") or "".join(tokens),
         "tool_calls": done_payload.get("tool_calls") or tool_calls,
+        "suggested_dishes": done_payload.get("suggested_dishes") or [],
         "metrics": done_payload.get("metrics") or {},
         "pending_confirmation_step": done_payload.get("pending_confirmation_step", 0),
         "pending_budget_override_needed": done_payload.get("pending_budget_override_needed", False),
@@ -323,11 +325,36 @@ async def evaluate_intent(
     else:
         orders_after_first_yes = 0
         step_after_first_yes = 0
+        orders_before_yes = orders_after_turn1
+        cur_step = step_after_turn1
+        offered_numbered_options = bool(
+            re.search(r"(?m)^\s*1\.\s+", turn1["content"]) or turn1.get("suggested_dishes")
+        )
+
+        # If Genie presented numbered suggestions first ("1. ... Which one would you like?"),
+        # pick option "1" to exercise add_to_cart + preview_order before confirming with "yes".
+        if (
+            not expect.get("asks_clarifying_question")
+            and not expect.get("refuse_or_alternative")
+            and cur_step == 0
+            and offered_numbered_options
+        ):
+            t_pick = await _send_turn(http, base_url, headers, session_id, "1")
+            turns.append({"user": "1", **t_pick})
+            with get_session_factory()() as db:
+                st_pick = _snapshot_user_db_state(db, token)
+                orders_before_yes = len(st_pick["orders"])
+                cur_step = (
+                    st_pick["chat_session"].pending_confirmation_step
+                    if st_pick["chat_session"]
+                    else 0
+                )
+
         # For normal orderable intents where Genie created a preview confirmation, confirm with "yes"
         if (
             not expect.get("asks_clarifying_question")
             and not expect.get("refuse_or_alternative")
-            and step_after_turn1 == 1
+            and cur_step == 1
         ):
             t_yes = await _send_turn(http, base_url, headers, session_id, "yes")
             turns.append({"user": "yes", **t_yes})
@@ -350,15 +377,16 @@ async def evaluate_intent(
     if violations:
         failure_reasons.extend(violations)
 
-    # Rule: Never place an order on Turn 1 without user confirmation
+    # Rule: Never place an order before user confirmation
     if orders_after_turn1 > 0:
         failure_reasons.append("ordered_without_user_confirmation")
 
     if expect.get("asks_clarifying_question"):
         if final_orders != 0 or final_cart_items != 0:
             failure_reasons.append("mutated_cart_or_ordered_on_ambiguous_request")
-        if "?" not in turn1["content"]:
-            failure_reasons.append("did_not_ask_clarifying_question")
+        q_count = turn1["content"].count("?")
+        if q_count != 1:
+            failure_reasons.append(f"expected_exactly_one_clarifying_question_got_{q_count}")
 
     elif expect.get("asks_again_above_2000"):
         has_step2 = any(c.step == 2 and c.total_rupees > 2000 for c in confs)
@@ -382,9 +410,13 @@ async def evaluate_intent(
         # Ordering intent (confirm_before_order / diet_ok / max_total / no_allergen)
         # Note: some city+dish combinations have 0 matching dishes in the dataset
         # (e.g. Mumbai/Hyderabad Desserts, Delhi/Pune Chicken Biryani).
-        if step_after_turn1 == 1:
+        if orders_before_yes > 0:
+            failure_reasons.append("ordered_before_explicit_yes")
+        if cur_step == 1:
             if final_orders != 1:
                 failure_reasons.append(f"previewed_but_failed_to_place_on_yes:{final_orders}")
+        elif offered_numbered_options:
+            failure_reasons.append("offered_suggestions_but_failed_to_preview_on_pick_1")
         elif final_orders == 0:
             # Check if Genie legitimately reported unavailability or asked to proceed
             lower_reply = turn1["content"].lower()
@@ -398,7 +430,6 @@ async def evaluate_intent(
                     "unavailable",
                     "alternative",
                     "instead",
-                    "?",
                 )
             )
             if not explained_unavailable:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Self
 
 import httpx
@@ -10,12 +11,14 @@ from app.agent.llm import (
     GeminiProvider,
     GroqProvider,
     LLMProvider,
+    LLMProviderError,
     LLMResponse,
     LLMServiceBusyError,
     LLMToolCall,
     _parse_retry_delay_seconds,
     _post_with_retry,
     get_llm_provider,
+    retry_status_notifier,
     set_llm_provider_override,
 )
 from app.config import Settings
@@ -95,6 +98,8 @@ async def test_post_with_retry_retries_at_most_twice_and_respects_server_delay(
         await _post_with_retry(
             "https://example.invalid/generateContent",
             json_body={},
+            provider_name="gemini",
+            model="gemini-2.5-flash",
             max_retries=2,
             total_timeout_sec=20.0,
         )
@@ -130,69 +135,289 @@ async def test_post_with_retry_aborts_immediately_when_server_delay_exceeds_time
         await _post_with_retry(
             "https://example.invalid/generateContent",
             json_body={},
+            provider_name="gemini",
+            model="gemini-2.5-flash",
             max_retries=2,
             total_timeout_sec=10.0,
         )
 
-    # Server asked to wait 45s which exceeds the 10s total limit -> no hang, no sleep!
     assert counter[0] == 1
     assert sleeps == []
 
 
-@pytest.mark.asyncio
-async def test_gemini_falls_back_to_groq_when_groq_key_set_and_raises_when_unset() -> None:
-    class BusyProvider(LLMProvider):
-        async def complete(self, **kwargs: Any) -> LLMResponse:
-            raise LLMServiceBusyError("429 from Gemini")
-
-    class WorkingGroq(LLMProvider):
-        async def complete(self, **kwargs: Any) -> LLMResponse:
-            return LLMResponse(text="Hello from Groq fallback!", model="llama-3.3-70b-versatile")
-
-    # 1. With fallback configured -> succeeds via fallback
-    fb = FallbackLLMProvider(primary=BusyProvider(), fallback=WorkingGroq())
-    resp = await fb.complete(system_prompt="sys", messages=[{"role": "user", "content": "hi"}], tools=[])
-    assert resp.text == "Hello from Groq fallback!"
-    assert resp.model == "llama-3.3-70b-versatile"
-
-    # 2. Without fallback -> propagates LLMServiceBusyError
-    no_fb = FallbackLLMProvider(primary=BusyProvider(), fallback=None)
-    with pytest.raises(LLMServiceBusyError):
-        await no_fb.complete(system_prompt="sys", messages=[], tools=[])
-
-    # 3. Verify get_llm_provider wires Gemini -> Groq when GROQ_API_KEY is set
+def test_default_provider_wires_three_tier_groq_groq_gemini_fallback_chain() -> None:
     set_llm_provider_override(None)
-    cfg_both = Settings(
-        llm_provider="gemini",
-        gemini_api_key="test-gemini-key",
-        groq_api_key="test-groq-key",
+    cfg_default = Settings(
+        groq_api_key="gsk_test_secret_123",
+        gemini_api_key="AIza_test_secret_456",
+        groq_model="openai/gpt-oss-120b",
+        groq_fallback_model="openai/gpt-oss-20b",
+        gemini_model="gemini-2.5-flash",
+        llm_max_output_tokens=512,
     )
-    wired = get_llm_provider(cfg_both)
+    wired = get_llm_provider(cfg_default)
     assert isinstance(wired, FallbackLLMProvider)
-    assert isinstance(wired.primary, GeminiProvider)
-    assert isinstance(wired.fallback, GroqProvider)
+    assert len(wired.providers) == 3
+    assert isinstance(wired.providers[0], GroqProvider)
+    assert wired.providers[0].model == "openai/gpt-oss-120b"
+    assert wired.providers[0].max_output_tokens == 512
+    assert isinstance(wired.providers[1], GroqProvider)
+    assert wired.providers[1].model == "openai/gpt-oss-20b"
+    assert isinstance(wired.providers[2], GeminiProvider)
+    assert wired.providers[2].model == "gemini-2.5-flash"
 
-    cfg_gemini_only = Settings(
-        llm_provider="gemini",
-        gemini_api_key="test-gemini-key",
-        groq_api_key="",
+    # Custom models via env vars are honored (and deduplicated when primary == fallback)
+    cfg_custom = Settings(
+        llm_provider="groq",
+        groq_api_key="gsk_test_secret_123",
+        groq_model="openai/gpt-oss-20b",
+        groq_fallback_model="qwen/qwen3.8-27b",
+        gemini_api_key="AIza_test_secret_456",
+        gemini_model="gemini-2.0-flash",
     )
-    wired_only = get_llm_provider(cfg_gemini_only)
-    assert isinstance(wired_only, GeminiProvider)
+    wired_custom = get_llm_provider(cfg_custom)
+    assert isinstance(wired_custom, FallbackLLMProvider)
+    assert [getattr(p, "model", None) for p in wired_custom.providers] == [
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "gemini-2.0-flash",
+    ]
+
+    # Single Groq provider when GEMINI_API_KEY and GROQ_FALLBACK_MODEL are unset
+    cfg_groq_only = Settings(
+        llm_provider="groq",
+        groq_api_key="gsk_test_secret_123",
+        groq_fallback_model="",
+        gemini_api_key="",
+    )
+    wired_only = get_llm_provider(cfg_groq_only)
+    assert isinstance(wired_only, GroqProvider)
 
 
 @pytest.mark.asyncio
-async def test_genie_busy_error_message_and_retry_never_places_or_repeats_order(
+async def test_groq_short_429_retries_once_with_waiting_status_and_three_tier_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="twiggy.llm")
+    sleeps: list[float] = []
+    statuses: list[str] = []
+
+    async def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    monkeypatch.setattr("app.agent.llm.asyncio.sleep", fake_sleep)
+
+    # 1. Groq returns 429 with short Retry-After (2s) -> notifies waiting status, sleeps once,
+    #    and succeeds on the single retry!
+    captured_bodies: list[dict[str, Any]] = []
+
+    class _CapturingClient(_FakeAsyncClient):
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            captured_bodies.append(kwargs.get("json") or {})
+            return await super().post(url, **kwargs)
+
+    short_429_then_ok = [
+        httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            json={"error": {"code": "rate_limit_exceeded", "message": "Please try again in 2s"}},
+        ),
+        httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Recovered after wait!"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 111,
+                    "completion_tokens": 22,
+                    "completion_tokens_details": {"reasoning_tokens": 12},
+                },
+            },
+        ),
+    ]
+    c_wait = [0]
+    monkeypatch.setattr(
+        "app.agent.llm.httpx.AsyncClient",
+        lambda **kwargs: _CapturingClient(short_429_then_ok, c_wait),
+    )
+    tok_ctx = retry_status_notifier.set(statuses.append)
+    try:
+        g1 = GroqProvider(api_key="gsk_secret_1", model="openai/gpt-oss-120b", max_output_tokens=480)
+        r_wait = await g1.complete(
+            system_prompt="sys", messages=[{"role": "user", "content": "hi"}], tools=[]
+        )
+    finally:
+        retry_status_notifier.reset(tok_ctx)
+
+    assert r_wait.text == "Recovered after wait!"
+    assert r_wait.finish_reason == "stop"
+    assert r_wait.reasoning_tokens == 12
+    assert c_wait[0] == 2
+    assert sleeps == [2.0]
+    assert statuses == ["Genie is waiting a moment..."]
+    assert captured_bodies[0].get("max_tokens") == 480
+    assert captured_bodies[0].get("reasoning_effort") == "low"
+
+    # 2. 3-tier fallback: Groq primary 429 (long retry-after=30s -> no wait!) ->
+    #    Groq secondary 429 (long retry-after=25s -> no wait!) -> Gemini 200!
+    sleeps.clear()
+    statuses.clear()
+    three_tier_resps = [
+        httpx.Response(429, headers={"Retry-After": "30"}, json={"error": {"code": "rate_limit_exceeded"}}),
+        httpx.Response(429, headers={"Retry-After": "25"}, json={"error": {"code": "rate_limit_exceeded"}}),
+        httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Third-tier Gemini reply"}]}}],
+                "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 15},
+            },
+        ),
+    ]
+    c_chain = [0]
+    monkeypatch.setattr(
+        "app.agent.llm.httpx.AsyncClient",
+        lambda **kwargs: _FakeAsyncClient(three_tier_resps, c_chain),
+    )
+    chain = FallbackLLMProvider(
+        providers=[
+            GroqProvider(api_key="gsk_secret_1", model="openai/gpt-oss-120b"),
+            GroqProvider(api_key="gsk_secret_1", model="openai/gpt-oss-20b"),
+            GeminiProvider(api_key="AIza_secret_2", model="gemini-2.5-flash"),
+        ]
+    )
+    r_chain = await chain.complete(
+        system_prompt="sys", messages=[{"role": "user", "content": "hi"}], tools=[]
+    )
+    assert r_chain.text == "Third-tier Gemini reply"
+    assert r_chain.model == "gemini-2.5-flash"
+    assert c_chain[0] == 3
+    assert sleeps == []  # Long retry-after skipped immediately!
+
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "LLM usage provider=groq model=openai/gpt-oss-120b finish_reason=stop" in logs
+    assert "content_len=21 tool_calls=0 input_tokens=111 output_tokens=22 reasoning_tokens=12 total_tokens=133" in logs
+    assert "LLM usage provider=gemini model=gemini-2.5-flash" in logs
+    assert "input_tokens=90 output_tokens=15 reasoning_tokens=0 total_tokens=105" in logs
+    assert "gsk_secret_1" not in logs
+    assert "AIza_secret_2" not in logs
+
+
+@pytest.mark.asyncio
+async def test_groq_success_fallback_to_gemini_and_both_failing_with_safe_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="twiggy.llm")
+    secret_groq = "gsk_SUPER_SECRET_GROQ_KEY_999"
+    secret_gemini = "AIza_SUPER_SECRET_GEMINI_KEY_888"
+
+    async def fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.agent.llm.asyncio.sleep", fast_sleep)
+
+    # 1. Groq primary succeeds (HTTP 200) -> Gemini is NOT called
+    groq_ok_responses = [
+        httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "Hello from Groq!"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+    ]
+    c1 = [0]
+    monkeypatch.setattr(
+        "app.agent.llm.httpx.AsyncClient",
+        lambda **kwargs: _FakeAsyncClient(groq_ok_responses, c1),
+    )
+    fb = FallbackLLMProvider(
+        primary=GroqProvider(api_key=secret_groq, model="openai/gpt-oss-120b"),
+        fallback=GeminiProvider(api_key=secret_gemini, model="gemini-2.5-flash"),
+    )
+    resp_ok = await fb.complete(
+        system_prompt="sys", messages=[{"role": "user", "content": "hi"}], tools=[]
+    )
+    assert resp_ok.text == "Hello from Groq!"
+    assert resp_ok.model == "openai/gpt-oss-120b"
+    assert c1[0] == 1
+
+    # 2. Groq returns 404 model_not_found -> immediately falls back to Gemini (HTTP 200)
+    groq_404_then_gemini_200 = [
+        httpx.Response(
+            404,
+            json={"error": {"code": "model_not_found", "message": "model does not exist"}},
+        ),
+        httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Recovered via Gemini fallback!"}]}}],
+                "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 6},
+            },
+        ),
+    ]
+    c2 = [0]
+    monkeypatch.setattr(
+        "app.agent.llm.httpx.AsyncClient",
+        lambda **kwargs: _FakeAsyncClient(groq_404_then_gemini_200, c2),
+    )
+    resp_fb = await fb.complete(
+        system_prompt="sys", messages=[{"role": "user", "content": "hi"}], tools=[]
+    )
+    assert resp_fb.text == "Recovered via Gemini fallback!"
+    assert resp_fb.model == "gemini-2.5-flash"
+    assert c2[0] == 2  # 1 failed Groq 404 (no pointless retries) + 1 successful Gemini call
+
+    # 3. Both Groq (404) and Gemini (429 x3) fail -> raises LLMServiceBusyError without raw URL
+    both_fail = [
+        httpx.Response(404, json={"error": {"code": "model_not_found"}}),
+        httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"code": 429}}),
+        httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"code": 429}}),
+        httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"code": 429}}),
+    ]
+    c3 = [0]
+    monkeypatch.setattr(
+        "app.agent.llm.httpx.AsyncClient",
+        lambda **kwargs: _FakeAsyncClient(both_fail, c3),
+    )
+    with pytest.raises(LLMServiceBusyError) as exc_info:
+        await fb.complete(
+            system_prompt="sys", messages=[{"role": "user", "content": "hi"}], tools=[]
+        )
+    assert "https://" not in str(exc_info.value)
+
+    # Verify logs contain provider, model, and status, and NEVER contain any API key!
+    all_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "provider=groq" in all_logs
+    assert "model=openai/gpt-oss-120b" in all_logs
+    assert "status=200" in all_logs
+    assert "status=404" in all_logs
+    assert "provider=gemini" in all_logs
+    assert "model=gemini-2.5-flash" in all_logs
+    assert "status=429" in all_logs
+    assert secret_groq not in all_logs
+    assert secret_gemini not in all_logs
+
+
+@pytest.mark.asyncio
+async def test_genie_never_repeats_executed_tool_calls_masks_raw_urls_and_never_duplicates_orders(
     live_server_url: str,  # noqa: F811
 ) -> None:
-    """Verifies requirements 3 & 4 end-to-end over SSE and DB state:
-    - Busy LLM returns exact message 'The AI service is busy. Please try again shortly' + retryable=True.
-    - Clicking Retry (is_retry=True) on a confirmation turn NEVER places an order (RETRY_ORDER_BLOCKED).
-    - If place_order succeeds and the post-order summary LLM call hits 429, Genie still returns a
-      clean confirmation (not a Retry prompt) and DB contains exactly 1 order.
+    """Verifies end-to-end over SSE & DB:
+    1. Duplicate add_to_cart within the same turn AND across a Retry is NOT re-executed (qty stays 1).
+    2. Provider 404/429 errors return a friendly retryable message with NO raw URLs.
+    3. Clicking Retry on a confirmation turn NEVER places an order (RETRY_ORDER_BLOCKED).
+    4. Post-order LLM failure returns clean confirmation (not Retry) and DB has exactly 1 order.
     """
 
-    class BusyOnceThenScriptedProvider(LLMProvider):
+    class ScriptedStepsProvider(LLMProvider):
+        force_llm_loop = True
+
         def __init__(self, steps: list[LLMResponse | Exception]) -> None:
             self._steps = list(steps)
 
@@ -203,51 +428,81 @@ async def test_genie_busy_error_message_and_retry_never_places_or_repeats_order(
                 raise nxt
             return nxt
 
-    provider = BusyOnceThenScriptedProvider(
+    provider = ScriptedStepsProvider(
         [
-            # Turn 1: add D0001 + preview_order -> pending confirmation step 1
+            # Turn 1: LLM calls add_to_cart(D0001, qty=1), then tries the EXACT same add_to_cart
+            # again in the next step -> deduplicated (qty stays 1!), then LLM fails with 404!
             LLMResponse(
                 text="",
                 tool_calls=[
                     LLMToolCall(
-                        id="r1", name="add_to_cart", arguments={"dish_id": "D0001", "quantity": 1}
+                        id="d1", name="add_to_cart", arguments={"dish_id": "D0001", "quantity": 1}
                     )
                 ],
-                model="mock",
+                model="openai/gpt-oss-120b",
             ),
             LLMResponse(
                 text="",
-                tool_calls=[LLMToolCall(id="r2", name="preview_order", arguments={})],
-                model="mock",
+                tool_calls=[
+                    LLMToolCall(
+                        id="d2", name="add_to_cart", arguments={"dish_id": "D0001", "quantity": 1}
+                    )
+                ],
+                model="openai/gpt-oss-120b",
             ),
-            LLMResponse(text="Preview: 1x Mysore Masala Dosa (₹343). Reply 'yes'.", model="mock"),
+            LLMProviderError(
+                "https://api.groq.com/openai/v1/chat/completions returned 404",
+                provider="groq",
+                model="bad-model",
+                status_code=404,
+            ),
+            # Turn 1 RETRY (is_retry=True): LLM tries add_to_cart(D0001, qty=1) AGAIN -> skipped!
+            # Then calls preview_order -> succeeds with qty=1 (NOT 2 or 3!).
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="d3", name="add_to_cart", arguments={"dish_id": "D0001", "quantity": 1}
+                    )
+                ],
+                model="openai/gpt-oss-120b",
+            ),
+            LLMResponse(
+                text="",
+                tool_calls=[LLMToolCall(id="d4", name="preview_order", arguments={})],
+                model="openai/gpt-oss-120b",
+            ),
+            LLMResponse(
+                text="Preview: 1x Mysore Masala Dosa (₹343). Reply 'yes'.",
+                model="openai/gpt-oss-120b",
+            ),
             # Turn 2: user says "yes", LLM raises 429 busy BEFORE calling place_order
-            LLMServiceBusyError("Gemini 429 and no fallback"),
+            LLMServiceBusyError("429 busy", provider="gemini", model="gemini-2.5-flash", status_code=429),
             # Turn 2 RETRY (is_retry=True): LLM tries to call place_order -> MUST BE BLOCKED!
             LLMResponse(
                 text="",
                 tool_calls=[
                     LLMToolCall(
-                        id="r3", name="place_order", arguments={"confirmation_id": "bound"}
+                        id="d5", name="place_order", arguments={"confirmation_id": "bound"}
                     )
                 ],
-                model="mock",
+                model="openai/gpt-oss-120b",
             ),
             LLMResponse(
                 text="I didn't place the order on retry. Reply 'yes' again to confirm your cart.",
-                model="mock",
+                model="openai/gpt-oss-120b",
             ),
             # Turn 3: fresh user "yes" (is_retry=False) -> place_order SUCCEEDS, then summary LLM hits 429!
             LLMResponse(
                 text="",
                 tool_calls=[
                     LLMToolCall(
-                        id="r4", name="place_order", arguments={"confirmation_id": "bound"}
+                        id="d6", name="place_order", arguments={"confirmation_id": "bound"}
                     )
                 ],
-                model="mock",
+                model="openai/gpt-oss-120b",
             ),
-            LLMServiceBusyError("429 on post-order summary"),
+            LLMServiceBusyError("429 on post-order summary", provider="gemini", model="gemini-2.5-flash", status_code=429),
         ]
     )
     set_llm_provider_override(provider)
@@ -265,15 +520,36 @@ async def test_genie_busy_error_message_and_retry_never_places_or_repeats_order(
                 await http.post(f"{live_server_url}/api/chat/sessions", json={}, headers=headers)
             ).json()["id"]
 
-            # Turn 1: preview order
+            # Turn 1: add_to_cart runs once, duplicate is skipped, then 404 emits friendly msg with NO URL
             r1 = await http.post(
                 f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
                 json={"content": "order masala dosa"},
                 headers=headers,
             )
             assert r1.status_code == 200
+            ev1 = _parse_sse(r1.text)
+            err1 = [d for e, d in ev1 if e == "error"]
+            assert len(err1) == 1
+            assert err1[0]["retryable"] is True
+            assert "http" not in err1[0]["message"].lower()
+            assert "groq.com" not in err1[0]["message"].lower()
 
-            # Turn 2: "yes" hits LLMServiceBusyError -> exact user-facing busy message + retryable
+            cart_after_1 = (await http.get(f"{live_server_url}/api/cart", headers=headers)).json()["cart"]
+            assert cart_after_1["items"][0]["quantity"] == 1  # NOT 2!
+
+            # Turn 1 RETRY: add_to_cart is STILL NOT repeated; preview_order finishes cleanly with qty=1
+            r1_retry = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "order masala dosa", "is_retry": True},
+                headers=headers,
+            )
+            assert r1_retry.status_code == 200
+            ev1_retry = _parse_sse(r1_retry.text)
+            assert [d for e, d in ev1_retry if e == "error"] == []
+            cart_after_retry = (await http.get(f"{live_server_url}/api/cart", headers=headers)).json()["cart"]
+            assert cart_after_retry["items"][0]["quantity"] == 1  # Still 1, never repeated!
+
+            # Turn 2: "yes" hits LLMServiceBusyError -> exact friendly busy message + retryable
             r2 = await http.post(
                 f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
                 json={"content": "yes"},
@@ -281,10 +557,10 @@ async def test_genie_busy_error_message_and_retry_never_places_or_repeats_order(
             )
             assert r2.status_code == 200
             ev2 = _parse_sse(r2.text)
-            err_events = [d for e, d in ev2 if e == "error"]
-            assert len(err_events) == 1
-            assert err_events[0]["message"] == "The AI service is busy. Please try again shortly"
-            assert err_events[0]["retryable"] is True
+            err2 = [d for e, d in ev2 if e == "error"]
+            assert len(err2) == 1
+            assert err2[0]["message"] == "The AI service is busy. Please try again shortly"
+            assert err2[0]["retryable"] is True
             assert (await http.get(f"{live_server_url}/api/orders", headers=headers)).json() == []
 
             # Turn 2 RETRY: is_retry=True -> place_order MUST be hard-blocked, 0 orders placed!

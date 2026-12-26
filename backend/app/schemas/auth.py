@@ -12,6 +12,10 @@ def _reject_non_whole_budget(value: object) -> object:
         return None
     if isinstance(value, (bool, float)):
         raise ValueError("Budget must be a whole number above 0.")  # noqa: TRY004
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError("Budget must be a whole number above 0.")
+        return value
     if isinstance(value, str):
         cleaned = value.strip()
         if not cleaned:

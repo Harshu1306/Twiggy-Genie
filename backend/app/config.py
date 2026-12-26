@@ -4,6 +4,7 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_SQLITE_PATH = REPO_ROOT / "twiggy_local.db"
 
 
@@ -17,7 +18,7 @@ def normalize_database_url(url: str) -> str:
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=str(REPO_ROOT / ".env"),
+        env_file=(str(REPO_ROOT / ".env"), str(BACKEND_DIR / ".env")),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -34,11 +35,13 @@ class Settings(BaseSettings):
     high_value_threshold_rupees: int = 2000
     confirmation_ttl_seconds: int = 300
 
-    llm_provider: str = "gemini"
+    llm_provider: str = "groq"
+    groq_api_key: str = ""
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_fallback_model: str = "openai/gpt-oss-20b"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
-    groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    llm_max_output_tokens: int = 1024
 
     @property
     def normalized_database_url(self) -> str:

@@ -125,8 +125,23 @@ export interface ToolTraceItem {
   arguments: Record<string, unknown>;
   ok?: boolean;
   error_code?: string | null;
+  duration_ms?: number;
   result?: Record<string, unknown>;
   pending?: boolean;
+}
+
+export interface ServerSuggestedDish {
+  dish_id: string;
+  name: string;
+  restaurant_id?: string | null;
+  restaurant_name?: string | null;
+  cuisine?: string | null;
+  price: number;
+  estimated_eta_minutes?: number | null;
+  spice_level?: number | null;
+  veg_type?: string | null;
+  jain_friendly?: boolean;
+  is_alternative?: boolean;
 }
 
 export interface ChatMessage {
@@ -134,6 +149,7 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   tool_calls?: ToolTraceItem[];
+  suggested_dishes?: ServerSuggestedDish[];
   order?: OrderSummary | null;
   error?: boolean;
   retryable?: boolean;
@@ -155,4 +171,24 @@ export interface ChatSession {
   pending_budget_override_needed: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface OrderPreviewResponse {
+  ok: boolean;
+  confirmation_id: string | null;
+  expires_at: string | null;
+  requires_high_value_ack: boolean;
+  exceeds_profile_budget: boolean;
+  warnings: string[];
+  delivery_address: string | null;
+  cart: CartSummary | null;
+}
+
+export interface PlaceOrderResponse {
+  ok: boolean;
+  error_code: string | null;
+  message: string | null;
+  second_confirmation_id: string | null;
+  second_confirmation_expires_at: string | null;
+  order: OrderSummary | null;
 }

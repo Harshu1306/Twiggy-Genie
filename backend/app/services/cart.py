@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import Cart, CartItem, Dish, Restaurant, User, utcnow
+from app.models import Cart, CartItem, Dish, OrderConfirmation, Restaurant, User, utcnow
 from app.schemas.commerce import CartEditMode, CartItemOut, CartSummary
 from app.services.errors import ServiceError
 from app.services.geo import cart_eta_minutes, dish_eta_minutes, travel_minutes
@@ -155,6 +155,12 @@ def add_to_cart(
             )
             if not remaining:
                 cart.restaurant_id = None
+                cart.restricted_diet = None
+                cart.restricted_allergens = []
+                cart.restricted_max_budget = None
+                effective_diet = user.diet
+                effective_allergens = list(user.allergens or [])
+                effective_max_budget = None
             cart.cart_version += 1
             cart.updated_at = utcnow()
             session.commit()
@@ -238,6 +244,41 @@ def view_cart(
         max_budget=max_budget,
     )
     session.commit()
+    return build_cart_summary(
+        session, user, cart, effective_diet, effective_allergens, effective_max_budget
+    )
+
+
+def reset_chat_budget(session: Session, user: User) -> CartSummary:
+    """Remove chat-only max_budget on New Chat while keeping profile budget."""
+    cart = get_or_create_cart(session, user)
+    items = list(session.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all())
+    changed = False
+
+    if cart.restricted_max_budget is not None:
+        cart.restricted_max_budget = None
+        changed = True
+    if not items and (cart.restricted_diet is not None or cart.restricted_allergens):
+        cart.restricted_diet = None
+        cart.restricted_allergens = []
+        changed = True
+
+    if changed:
+        now = utcnow()
+        cart.cart_version += 1
+        cart.updated_at = now
+        session.execute(
+            update(OrderConfirmation)
+            .where(
+                OrderConfirmation.user_id == user.id,
+                OrderConfirmation.consumed_at.is_(None),
+                OrderConfirmation.expires_at > now,
+            )
+            .values(expires_at=now)
+        )
+        session.commit()
+
+    effective_diet, effective_allergens, effective_max_budget = apply_cart_restrictions(cart, user)
     return build_cart_summary(
         session, user, cart, effective_diet, effective_allergens, effective_max_budget
     )
@@ -338,4 +379,14 @@ def recheck_cart_after_profile_update(
     summary = build_cart_summary(
         session, user, cart, effective_diet, effective_allergens, effective_max_budget
     )
+    if (
+        summary.items
+        and user.default_budget is not None
+        and summary.total_rupees > user.default_budget
+    ):
+        warnings.append(
+            f"Your current cart total (₹{summary.total_rupees}) exceeds your maximum budget "
+            f"per order (₹{user.default_budget}). Ordering will require adjusting the cart "
+            "or an explicit budget override."
+        )
     return removed_names, warnings, summary

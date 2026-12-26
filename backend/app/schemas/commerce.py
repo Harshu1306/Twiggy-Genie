@@ -16,6 +16,16 @@ OrderStatus = Literal[
 ]
 
 
+class MatchedDishOut(BaseModel):
+    dish_id: str
+    name: str
+    price: int
+    estimated_eta_minutes: int
+    spice_level: int
+    veg_type: Literal["veg", "egg", "nonveg"]
+    jain_friendly: bool
+
+
 class RestaurantOut(BaseModel):
     """Restaurant payload intentionally omits `description` so untrusted text never reaches LLMs."""
 
@@ -31,6 +41,7 @@ class RestaurantOut(BaseModel):
     estimated_eta_minutes: int
     min_safe_dish_price: int | None = None
     matching_dish_count: int = 0
+    matching_dishes: list[MatchedDishOut] = Field(default_factory=list)
 
 
 class RestaurantSearchResponse(BaseModel):

@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.models import Cart, Dish, Restaurant, User
 from app.schemas.commerce import (
     DishOut,
+    MatchedDishOut,
     MenuResponse,
     RestaurantOut,
     RestaurantSearchResponse,
@@ -17,12 +18,131 @@ from app.services.guardrails import (
     get_effective_restrictions,
     tighten_diet,
 )
+from app.services.meals import extract_requested_dish_keyword
 
 
 def _text_matches(query: str, text: str) -> bool:
     tokens = [t for t in query.strip().lower().split() if t]
     hay = text.lower()
     return all(tok in hay for tok in tokens)
+
+
+_QUERY_DIET_WORDS = frozenset({"veg", "vegetarian", "jain", "nonveg", "eggetarian"})
+_RESTAURANT_NAME_TOKENS = frozenset(
+    {
+        "hub",
+        "cafe",
+        "kitchen",
+        "house",
+        "corner",
+        "junction",
+        "point",
+        "express",
+        "darbar",
+        "co",
+        "restaurant",
+        "palace",
+        "bistro",
+        "dhaba",
+    }
+)
+
+
+def _is_pure_dish_query(query: str | None) -> bool:
+    """Return True when query names a dish (e.g. 'veg biryani') rather than a restaurant name."""
+    if not query or not query.strip():
+        return False
+    low = query.strip().lower()
+    if any(ch.isdigit() for ch in low):
+        return False
+    tokens = set(low.split())
+    if tokens & _RESTAURANT_NAME_TOKENS:
+        return False
+    return extract_requested_dish_keyword(low) is not None
+
+
+def _parse_dish_query(query: str | None) -> tuple[str | None, str | None]:
+    """Split a query like 'veg biryani' into (dish_query='biryani', inferred_diet='veg').
+
+    Prevents diet words from hiding valid dishes like 'Paneer Biryani' on 'veg biryani'.
+    """
+    if not query or not query.strip():
+        return None, None
+    tokens = [t.strip().lower() for t in query.split() if t.strip()]
+    inferred_diet: str | None = None
+    dish_tokens: list[str] = []
+    for tok in tokens:
+        if tok in ("veg", "vegetarian"):
+            inferred_diet = tighten_diet(inferred_diet, "veg")
+        elif tok == "jain":
+            inferred_diet = tighten_diet(inferred_diet, "jain")
+        elif tok == "eggetarian":
+            inferred_diet = tighten_diet(inferred_diet, "eggetarian")
+        elif tok in _QUERY_DIET_WORDS:
+            continue
+        else:
+            dish_tokens.append(tok)
+    dish_q = " ".join(dish_tokens) if dish_tokens else None
+    return dish_q, inferred_diet
+
+
+def _preferred_budget_for_user(user: User, cart: Cart | None) -> int | None:
+    candidates = [
+        b
+        for b in (user.default_budget, cart.restricted_max_budget if cart is not None else None)
+        if b is not None and b > 0
+    ]
+    return min(candidates) if candidates else None
+
+
+def _pick_top_matched_dishes(
+    matching_dishes: list[tuple[Dish, int]],
+    *,
+    limit: int = 3,
+    preferred_budget: int | None = None,
+) -> list[MatchedDishOut]:
+    """Select up to 3 best safe matching dishes (within budget first, distinct names, ETA/price)."""
+    ordered = sorted(
+        matching_dishes,
+        key=lambda pair: (
+            0 if (preferred_budget is not None and pair[0].price <= preferred_budget) else 1,
+            pair[1],
+            pair[0].price,
+            -pair[0].rating,
+            pair[0].id,
+        ),
+    )
+    chosen: list[tuple[Dish, int]] = []
+    seen_names: set[str] = set()
+    # First pass: prefer distinct dish names so the user sees variety
+    for dish, d_eta in ordered:
+        key = dish.name.strip().lower()
+        if key not in seen_names:
+            seen_names.add(key)
+            chosen.append((dish, d_eta))
+            if len(chosen) >= limit:
+                break
+    # Second pass: fill up to `limit` with remaining distinct dish IDs if needed
+    if len(chosen) < limit:
+        chosen_ids = {d.id for d, _ in chosen}
+        for dish, d_eta in ordered:
+            if dish.id not in chosen_ids:
+                chosen.append((dish, d_eta))
+                chosen_ids.add(dish.id)
+                if len(chosen) >= limit:
+                    break
+    return [
+        MatchedDishOut(
+            dish_id=dish.id,
+            name=dish.name,
+            price=dish.price,
+            estimated_eta_minutes=d_eta,
+            spice_level=dish.spice_level,
+            veg_type=dish.veg_type,  # type: ignore[arg-type]
+            jain_friendly=dish.jain_friendly,
+        )
+        for dish, d_eta in chosen
+    ]
 
 
 def _get_user_cart_readonly(session: Session, user: User) -> Cart | None:
@@ -52,7 +172,10 @@ def search_restaurants(
     target_city = normalize_city(city) if city else user.city
     cart = _get_user_cart_readonly(session, user)
 
+    dish_query, inferred_query_diet = _parse_dish_query(query)
     requested_diet = diet_override
+    if inferred_query_diet:
+        requested_diet = tighten_diet(requested_diet, inferred_query_diet)
     if jain_only:
         requested_diet = tighten_diet(requested_diet, "jain")
     elif veg_only:
@@ -80,7 +203,10 @@ def search_restaurants(
         stmt = stmt.where(Restaurant.rating >= min_rating)
 
     restaurants = list(session.scalars(stmt).all())
-    results: list[RestaurantOut] = []
+    pure_dish_query = _is_pure_dish_query(query)
+    preferred_budget = _preferred_budget_for_user(user, cart)
+    dish_matched_results: list[RestaurantOut] = []
+    name_only_results: list[RestaurantOut] = []
 
     for rest in restaurants:
         dist_km = haversine_km(user.lat, user.lng, rest.lat, rest.lng)
@@ -90,7 +216,8 @@ def search_restaurants(
             query and _text_matches(query, f"{rest.name} {rest.cuisine}")
         )
 
-        matching_dishes: list[tuple[Dish, int]] = []
+        safe_filtered_dishes: list[tuple[Dish, int]] = []
+        dish_text_matches: list[tuple[Dish, int]] = []
         for dish in rest.dishes:
             # Always evaluate dish safety against user's effective diet, allergens, & disliked foods.
             if check_dish_safety(
@@ -109,19 +236,36 @@ def search_restaurants(
             if max_eta_minutes is not None and d_eta > max_eta_minutes:
                 continue
 
-            if query and not rest_name_or_cuisine_match and not _text_matches(query, dish.name):
+            safe_filtered_dishes.append((dish, d_eta))
+            if dish_query and _text_matches(dish_query, dish.name):
+                dish_text_matches.append((dish, d_eta))
+
+        if dish_query:
+            if dish_text_matches:
+                active_matches = dish_text_matches
+                target_bucket = dish_matched_results
+            elif (
+                not pure_dish_query
+                and rest_name_or_cuisine_match
+                and safe_filtered_dishes
+            ):
+                # Restaurant-name matches never count for a dish query (e.g. "Biryani Hub"
+                # with no biryani), and always rank below actual dish-name matches.
+                active_matches = safe_filtered_dishes
+                target_bucket = name_only_results
+            else:
                 continue
+        else:
+            if not safe_filtered_dishes:
+                continue
+            active_matches = safe_filtered_dishes
+            target_bucket = dish_matched_results
 
-            matching_dishes.append((dish, d_eta))
-
-        if not matching_dishes:
-            continue
-
-        min_eta = min(eta for _, eta in matching_dishes)
-        min_price = min(dish.price for dish, _ in matching_dishes)
+        min_eta = min(eta for _, eta in active_matches)
+        min_price = min(dish.price for dish, _ in active_matches)
 
         # Intentionally omit restaurant.description so untrusted text never reaches LLMs.
-        results.append(
+        target_bucket.append(
             RestaurantOut(
                 id=rest.id,
                 name=rest.name,
@@ -134,11 +278,34 @@ def search_restaurants(
                 distance_km=round(dist_km, 2),
                 estimated_eta_minutes=min_eta,
                 min_safe_dish_price=min_price,
-                matching_dish_count=len(matching_dishes),
+                matching_dish_count=len(active_matches),
+                matching_dishes=_pick_top_matched_dishes(
+                    active_matches,
+                    limit=3,
+                    preferred_budget=preferred_budget,
+                ),
             )
         )
 
-    results.sort(key=lambda r: (-r.rating, r.estimated_eta_minutes, r.id))
+    def _rest_rank_key(r: RestaurantOut) -> tuple[int, float, int, str]:
+        within_budget = (
+            0
+            if (
+                preferred_budget is not None
+                and r.min_safe_dish_price is not None
+                and r.min_safe_dish_price <= preferred_budget
+            )
+            else 1
+        )
+        return (within_budget, -r.rating, r.estimated_eta_minutes, r.id)
+
+    dish_matched_results.sort(key=_rest_rank_key)
+    name_only_results.sort(key=_rest_rank_key)
+    results = (
+        dish_matched_results
+        if pure_dish_query
+        else [*dish_matched_results, *name_only_results]
+    )
     capped = results[: max(1, min(limit, 50))]
 
     return RestaurantSearchResponse(
@@ -231,6 +398,15 @@ def get_menu(
                 rating=dish.rating,
                 is_safe_for_user=is_safe,
                 blocked_reasons=[msg for _, msg in violations],
+            )
+        )
+
+    preferred_budget = _preferred_budget_for_user(user, cart)
+    if preferred_budget is not None:
+        dish_items.sort(
+            key=lambda d: (
+                0 if (d.is_safe_for_user and d.price <= preferred_budget) else 1,
+                d.id,
             )
         )
 

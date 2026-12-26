@@ -29,10 +29,11 @@ export function DishIllustration({
       <img
         src={meta.src}
         alt={meta.alt}
-        className={`${SIZE_CLASSES[size]} rounded-xl border border-slate-200/70 object-cover`}
+        draggable={false}
+        className={`${SIZE_CLASSES[size]} rounded-2xl border border-[#E6DDD0] bg-[#FAF6EE] object-cover`}
       />
       {showCaption && (
-        <figcaption className="mt-0.5 text-[9px] leading-tight text-slate-400">
+        <figcaption className="mt-0.5 text-[9px] leading-tight text-[#8A7B74]">
           Illustrative image
         </figcaption>
       )}

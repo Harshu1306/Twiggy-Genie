@@ -22,6 +22,9 @@ import {
   type ProfileUpdateResponse,
   type UserProfile,
 } from "@/lib/types";
+import { validateOptionalWholeBudget } from "@/lib/validation";
+
+const BUDGET_QUICK_CHIPS = [200, 300, 500, 1000] as const;
 
 const DIET_OPTIONS: { value: DietType; label: string }[] = [
   { value: "veg", label: "Veg" },
@@ -51,6 +54,10 @@ export function PreferencesPanel({
   const [locationNote, setLocationNote] = useState<string | null>(null);
 
   const [diet, setDiet] = useState<DietType>(profile.diet);
+  const [budgetText, setBudgetText] = useState(
+    profile.default_budget ? String(profile.default_budget) : ""
+  );
+  const [budgetError, setBudgetError] = useState<string | null>(null);
   const [selectedAllergens, setSelectedAllergens] = useState<string[]>(
     profile.allergens || []
   );
@@ -68,6 +75,8 @@ export function PreferencesPanel({
     setCity(profile.city);
     setAddress(profile.address);
     setDiet(profile.diet);
+    setBudgetText(profile.default_budget ? String(profile.default_budget) : "");
+    setBudgetError(null);
     setSelectedAllergens(profile.allergens || []);
     setDislikedText((profile.disliked_foods || []).join(", "));
   }, [profile]);
@@ -128,11 +137,17 @@ export function PreferencesPanel({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    setSaving(true);
     setError(null);
     setSavedNotice(null);
     setWarnings([]);
 
+    const budgetCheck = validateOptionalWholeBudget(budgetText);
+    setBudgetError(budgetCheck.error);
+    if (budgetCheck.error) {
+      return;
+    }
+
+    setSaving(true);
     try {
       const payload: Parameters<typeof updateProfile>[0] = {
         city,
@@ -141,6 +156,8 @@ export function PreferencesPanel({
         allergens: selectedAllergens,
         allergen_text: allergenText,
         disliked_foods: parseDislikedFoods(dislikedText),
+        default_budget: budgetCheck.value ?? undefined,
+        clear_default_budget: budgetCheck.value === null,
         preferences_configured: true,
       };
       if (coords) {
@@ -149,14 +166,13 @@ export function PreferencesPanel({
       }
 
       const res = await updateProfile(payload);
+      setBudgetText(res.default_budget ? String(res.default_budget) : "");
       setSelectedAllergens(res.allergens);
       setDislikedText(res.disliked_foods.join(", "));
-      // Keep any unmatched allergens visible in the text box; clear mapped ones cleanly.
       setAllergenText(res.unmatched_allergens.join(", "));
       setWarnings(res.warnings || []);
       setSavedNotice("Preferences saved.");
       onSaved(res);
-      // Collapse neatly once saved if there are no safety warnings needing attention.
       if (!res.warnings || res.warnings.length === 0) {
         setOpen(false);
       }
@@ -170,22 +186,27 @@ export function PreferencesPanel({
   }
 
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white shadow-sm">
+    <div className="rounded-3xl border border-[#E6DDD0] bg-white shadow-xs">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="flex w-full items-center justify-between px-4 py-3 text-left"
+        className="flex w-full items-center justify-between px-4 py-3.5 text-left"
       >
-        <div className="flex items-center gap-2">
-          <SlidersHorizontal className="h-4 w-4 text-orange-600" />
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-[#F4DC6B] text-[#2B2321]">
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+          </span>
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">
+            <h2 className="font-display text-sm font-extrabold text-[#2B2321]">
               My Food Preferences
             </h2>
             {!open && (
-              <p className="text-[11px] text-slate-500">
+              <p className="text-[11px] text-[#6C5F5A]">
                 {profile.city} · {profile.diet}
+                {profile.default_budget
+                  ? ` · max ₹${profile.default_budget}`
+                  : ""}
                 {profile.allergens.length > 0
                   ? ` · no ${profile.allergens.join(", ")}`
                   : ""}
@@ -196,12 +217,12 @@ export function PreferencesPanel({
             )}
           </div>
         </div>
-        <div className="flex items-center gap-1 text-xs font-medium text-orange-600">
+        <div className="flex items-center gap-1 rounded-full bg-[#FAF6EE] px-2.5 py-1 text-xs font-bold text-[#2B2321]">
           <span>{open ? "Hide" : "Edit"}</span>
           {open ? (
-            <ChevronUp className="h-4 w-4" />
+            <ChevronUp className="h-3.5 w-3.5" />
           ) : (
-            <ChevronDown className="h-4 w-4" />
+            <ChevronDown className="h-3.5 w-3.5" />
           )}
         </div>
       </button>
@@ -209,10 +230,10 @@ export function PreferencesPanel({
       {open && (
         <form
           onSubmit={handleSave}
-          className="space-y-3.5 border-t border-slate-100 px-4 py-3.5 text-xs"
+          className="space-y-3.5 border-t border-[#E6DDD0] px-4 py-4 text-xs"
         >
           {!profile.preferences_configured && (
-            <p className="rounded-lg bg-orange-50 px-2.5 py-2 text-[11px] text-orange-900">
+            <p className="rounded-2xl border border-[#E6C84F] bg-[#FBF2C4]/70 px-3 py-2 text-[11px] font-medium text-[#2B2321]">
               Confirm your location, diet, and allergies before your first chat.
               You can edit these anytime.
             </p>
@@ -223,7 +244,7 @@ export function PreferencesPanel({
             <div className="flex items-center justify-between">
               <label
                 htmlFor="pref-city"
-                className="font-semibold text-slate-700"
+                className="font-bold text-[#2B2321]"
               >
                 Location
               </label>
@@ -231,7 +252,7 @@ export function PreferencesPanel({
                 type="button"
                 disabled={locating}
                 onClick={handleUseCurrentLocation}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-orange-300 hover:text-orange-700 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-full border border-[#E6DDD0] bg-[#FAF6EE] px-2.5 py-1 text-[11px] font-semibold text-[#2B2321] hover:border-[#2B2321]/50 disabled:opacity-50"
               >
                 <LocateFixed className="h-3 w-3" />
                 {locating ? "Locating..." : "Use my current location"}
@@ -242,7 +263,7 @@ export function PreferencesPanel({
                 id="pref-city"
                 value={city}
                 onChange={(e) => handleCityChange(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                className="rounded-xl border border-[#E6DDD0] bg-[#FFFDF8] px-2.5 py-2 text-xs text-[#2B2321]"
               >
                 {CITIES.map((c) => (
                   <option key={c} value={c}>
@@ -256,19 +277,17 @@ export function PreferencesPanel({
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
                 placeholder="Area / delivery address"
-                className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-orange-500"
+                className="rounded-xl border border-[#E6DDD0] bg-[#FFFDF8] px-2.5 py-2 text-xs text-[#2B2321] outline-none focus:border-[#2B2321] focus:ring-2 focus:ring-[#F4DC6B]"
               />
             </div>
             {locationNote && (
-              <p className="text-[11px] text-slate-500">{locationNote}</p>
+              <p className="text-[11px] text-[#6C5F5A]">{locationNote}</p>
             )}
           </div>
 
           {/* Diet */}
           <div>
-            <span className="mb-1.5 block font-semibold text-slate-700">
-              Diet
-            </span>
+            <span className="mb-1.5 block font-bold text-[#2B2321]">Diet</span>
             <div className="grid grid-cols-4 gap-1.5">
               {DIET_OPTIONS.map((opt) => {
                 const active = diet === opt.value;
@@ -277,10 +296,10 @@ export function PreferencesPanel({
                     key={opt.value}
                     type="button"
                     onClick={() => setDiet(opt.value)}
-                    className={`rounded-lg border px-2 py-1.5 text-center text-[11px] font-medium transition ${
+                    className={`rounded-xl border px-2 py-1.5 text-center text-[11px] font-bold transition ${
                       active
-                        ? "border-emerald-400 bg-emerald-100 text-emerald-900"
-                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                        ? "border-[#2B2321] bg-[#F4DC6B] text-[#2B2321]"
+                        : "border-[#E6DDD0] bg-[#FAF6EE] text-[#6C5F5A] hover:text-[#2B2321]"
                     }`}
                   >
                     {opt.label}
@@ -290,9 +309,84 @@ export function PreferencesPanel({
             </div>
           </div>
 
+          {/* Price preference (uses existing profile.default_budget) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-[#2B2321]">Price preference</span>
+              {budgetText.trim() !== "" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBudgetText("");
+                    setBudgetError(null);
+                  }}
+                  className="text-[11px] font-semibold text-[#6C5F5A] hover:text-[#2B2321] hover:underline"
+                >
+                  Clear limit
+                </button>
+              )}
+            </div>
+            <label
+              htmlFor="pref-budget"
+              className="block text-[11px] font-medium text-[#6C5F5A]"
+            >
+              Maximum budget per order (₹)
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {BUDGET_QUICK_CHIPS.map((amount) => {
+                const active = budgetText.trim() === String(amount);
+                return (
+                  <button
+                    key={amount}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setBudgetText(active ? "" : String(amount));
+                      setBudgetError(null);
+                    }}
+                    className={`rounded-xl border px-2 py-1.5 text-center text-[11px] font-bold transition ${
+                      active
+                        ? "border-[#2B2321] bg-[#F4DC6B] text-[#2B2321]"
+                        : "border-[#E6DDD0] bg-[#FAF6EE] text-[#2B2321] hover:border-[#2B2321]/50"
+                    }`}
+                  >
+                    ₹{amount}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              id="pref-budget"
+              type="text"
+              inputMode="numeric"
+              value={budgetText}
+              onChange={(e) => {
+                setBudgetText(e.target.value);
+                if (budgetError) setBudgetError(null);
+              }}
+              aria-invalid={!!budgetError}
+              placeholder="Custom amount — leave empty for no limit"
+              className={`w-full rounded-xl border px-2.5 py-2 text-xs text-[#2B2321] outline-none transition focus:border-[#2B2321] focus:ring-2 focus:ring-[#F4DC6B] ${
+                budgetError
+                  ? "border-[#B43B2E] bg-[#FCECE9]/40"
+                  : "border-[#E6DDD0] bg-[#FFFDF8]"
+              }`}
+            />
+            {budgetError ? (
+              <p role="alert" className="text-[11px] font-medium text-[#B43B2E]">
+                {budgetError}
+              </p>
+            ) : (
+              <p className="text-[11px] text-[#6C5F5A]">
+                Leave empty for no limit. Suggestions prioritize dishes within
+                this budget first.
+              </p>
+            )}
+          </div>
+
           {/* Allergies */}
           <div className="space-y-1.5">
-            <span className="block font-semibold text-slate-700">
+            <span className="block font-bold text-[#2B2321]">
               Allergies (hard-blocked)
             </span>
             <div className="flex flex-wrap gap-1.5">
@@ -305,10 +399,10 @@ export function PreferencesPanel({
                     key={a}
                     type="button"
                     onClick={() => toggleAllergen(a)}
-                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
                       active
-                        ? "border-rose-300 bg-rose-100 text-rose-800"
-                        : "border-slate-200 bg-white text-slate-600"
+                        ? "border-[#2B2321] bg-[#2B2321] text-[#FAF6EE]"
+                        : "border-[#E6DDD0] bg-[#FAF6EE] text-[#2B2321]"
                     }`}
                   >
                     {a}
@@ -322,10 +416,10 @@ export function PreferencesPanel({
               value={allergenText}
               onChange={(e) => setAllergenText(e.target.value)}
               placeholder="Other allergies (e.g. milk, prawns, almonds)"
-              className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-orange-500"
+              className="w-full rounded-xl border border-[#E6DDD0] bg-[#FFFDF8] px-2.5 py-2 text-xs text-[#2B2321] outline-none focus:border-[#2B2321] focus:ring-2 focus:ring-[#F4DC6B]"
             />
             {liveAllergenParse.mappedFromText.length > 0 && (
-              <p className="text-[11px] text-emerald-700">
+              <p className="text-[11px] font-medium text-[#246A47]">
                 Mapped:{" "}
                 {liveAllergenParse.mappedFromText
                   .map((m) => `${m.input} → ${m.mappedTo}`)
@@ -335,9 +429,9 @@ export function PreferencesPanel({
             {liveAllergenParse.unmatched.length > 0 && (
               <div
                 role="alert"
-                className="flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
+                className="flex items-start gap-1.5 rounded-2xl border border-[#E6C84F] bg-[#FBF2C4] px-3 py-2 text-[11px] text-[#2B2321]"
               >
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8A5A00]" />
                 <span>
                   We cannot guarantee safety for:{" "}
                   <strong>{liveAllergenParse.unmatched.join(", ")}</strong>. Our
@@ -352,7 +446,7 @@ export function PreferencesPanel({
           <div className="space-y-1">
             <label
               htmlFor="pref-disliked"
-              className="block font-semibold text-slate-700"
+              className="block font-bold text-[#2B2321]"
             >
               Don&apos;t recommend
             </label>
@@ -362,9 +456,9 @@ export function PreferencesPanel({
               value={dislikedText}
               onChange={(e) => setDislikedText(e.target.value)}
               placeholder="e.g. mushroom, paneer"
-              className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-orange-500"
+              className="w-full rounded-xl border border-[#E6DDD0] bg-[#FFFDF8] px-2.5 py-2 text-xs text-[#2B2321] outline-none focus:border-[#2B2321] focus:ring-2 focus:ring-[#F4DC6B]"
             />
-            <p className="text-[11px] text-slate-500">
+            <p className="text-[11px] text-[#6C5F5A]">
               Name-based filtering only — not an allergy guarantee. Dishes whose
               name contains these words are hidden and blocked.
             </p>
@@ -373,7 +467,7 @@ export function PreferencesPanel({
           {warnings.length > 0 && (
             <div
               role="alert"
-              className="space-y-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
+              className="space-y-1 rounded-2xl border border-[#E6C84F] bg-[#FBF2C4] px-3 py-2 text-[11px] text-[#2B2321]"
             >
               {warnings.map((w, i) => (
                 <p key={i}>{w}</p>
@@ -382,7 +476,7 @@ export function PreferencesPanel({
           )}
 
           {savedNotice && (
-            <div className="flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800">
+            <div className="flex items-center gap-1.5 rounded-xl bg-[#EAF6EE] px-3 py-1.5 text-[11px] font-semibold text-[#246A47]">
               <CheckCircle2 className="h-3.5 w-3.5" />
               <span>{savedNotice}</span>
             </div>
@@ -391,7 +485,7 @@ export function PreferencesPanel({
           {error && (
             <div
               role="alert"
-              className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700"
+              className="rounded-xl bg-[#FCECE9] px-3 py-1.5 text-[11px] font-medium text-[#B43B2E]"
             >
               {error}
             </div>
@@ -400,7 +494,7 @@ export function PreferencesPanel({
           <button
             type="submit"
             disabled={saving}
-            className="w-full rounded-xl bg-slate-900 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            className="btn-lift w-full rounded-full bg-[#2B2321] py-2.5 text-xs font-bold text-[#FAF6EE] hover:bg-[#3F3431] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {saving ? "Saving preferences..." : "Save preferences"}
           </button>

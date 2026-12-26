@@ -10,11 +10,17 @@ import {
   Sparkles,
   User as UserIcon,
 } from "lucide-react";
-import { CartPanel } from "@/components/CartPanel";
+import {
+  CartPanel,
+  type CartOrderPreviewState,
+  type ReplaceCartPromptState,
+} from "@/components/CartPanel";
 import { ChatPanel } from "@/components/ChatPanel";
 import { DishIllustration } from "@/components/DishIllustration";
 import { PreferencesPanel } from "@/components/PreferencesPanel";
 import {
+  addToCart,
+  ApiError,
   clearCart,
   clearStoredToken,
   createChatSession,
@@ -23,10 +29,16 @@ import {
   getProfile,
   getStoredToken,
   listOrders,
+  placeOrder,
+  previewOrder,
   sendChatMessageStream,
   type StreamCallbacks,
   updateCartItemQty,
 } from "@/lib/api";
+import {
+  type DraggedDishPayload,
+  formatBlockedCartReason,
+} from "@/lib/dragCart";
 import type {
   CartSummary,
   ChatMessage,
@@ -43,6 +55,7 @@ export default function HomePage() {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [cartBusy, setCartBusy] = useState(false);
   const [pendingConfirmationStep, setPendingConfirmationStep] = useState(0);
   const [pendingBudgetOverride, setPendingBudgetOverride] = useState(false);
@@ -50,6 +63,21 @@ export default function HomePage() {
   const [cuisineByRestaurantId, setCuisineByRestaurantId] = useState<
     Record<string, string>
   >({});
+
+  // Drag-to-Cart & Live Cart preview state (drop never auto-places an order)
+  const [draggingDish, setDraggingDish] = useState<DraggedDishPayload | null>(
+    null
+  );
+  const [cartError, setCartError] = useState<string | null>(null);
+  const [replacePrompt, setReplacePrompt] =
+    useState<ReplaceCartPromptState | null>(null);
+  const [cartPreview, setCartPreview] = useState<CartOrderPreviewState | null>(
+    null
+  );
+  const [previewBudgetOverrideMessage, setPreviewBudgetOverrideMessage] =
+    useState<string | null>(null);
+  const [orderPlacedNotice, setOrderPlacedNotice] =
+    useState<OrderSummary | null>(null);
 
   const initWorkspace = useCallback(async () => {
     const token = getStoredToken();
@@ -78,6 +106,13 @@ export default function HomePage() {
     initWorkspace();
   }, [initWorkspace]);
 
+  function clearCartFlowState() {
+    setCartPreview(null);
+    setPreviewBudgetOverrideMessage(null);
+    setReplacePrompt(null);
+    setCartError(null);
+  }
+
   async function startNewChat() {
     if (streaming) return;
     const sess = await createChatSession();
@@ -86,14 +121,187 @@ export default function HomePage() {
     setPendingConfirmationStep(0);
     setPendingBudgetOverride(false);
     setEditNotice(null);
+    setStatusMessage(null);
+    clearCartFlowState();
+    try {
+      const cartRes = await getCart();
+      setCart(cartRes.cart);
+    } catch {
+      // Keep current cart UI state if refresh fails
+    }
+  }
+
+  async function runCartPreview(overrideProfileBudget = false) {
+    setCartPreview(null);
+    setPreviewBudgetOverrideMessage(null);
+    try {
+      const pv = await previewOrder({
+        override_profile_budget: overrideProfileBudget,
+      });
+      if (pv.cart) {
+        setCart(pv.cart);
+      }
+      if (pv.ok && pv.confirmation_id && pv.cart) {
+        setCartPreview({
+          confirmationId: pv.confirmation_id,
+          step: 1,
+          totalRupees: pv.cart.total_rupees,
+          etaMinutes: pv.cart.estimated_eta_minutes,
+          deliveryAddress: pv.delivery_address,
+          warnings: pv.warnings || [],
+          requiresHighValueAck: pv.requires_high_value_ack,
+          overrideProfileBudget,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (
+          err.errorCode === "BUDGET_EXCEEDED" &&
+          err.extra.exceeds_profile_budget === true
+        ) {
+          setPreviewBudgetOverrideMessage(err.message);
+        } else {
+          setCartError(formatBlockedCartReason(err.errorCode, err.message));
+        }
+      } else {
+        setCartError(
+          err instanceof Error ? err.message : "Could not prepare order preview."
+        );
+      }
+    }
+  }
+
+  async function handleAddDishToCart(
+    dish: DraggedDishPayload,
+    replaceCartFlag = false
+  ) {
+    if (cartBusy || streaming) return;
+    setCartBusy(true);
+    setCartError(null);
+    setOrderPlacedNotice(null);
+    setCartPreview(null);
+    setPreviewBudgetOverrideMessage(null);
+    setPendingConfirmationStep(0);
+    setPendingBudgetOverride(false);
+
+    try {
+      const res = await addToCart({
+        dish_id: dish.dishId,
+        quantity: 1,
+        mode: "add",
+        replace_cart: replaceCartFlag,
+      });
+      setCart(res.cart);
+      setReplacePrompt(null);
+      if (res.cart.restaurant_id && dish.cuisine) {
+        const rid = res.cart.restaurant_id;
+        const c = dish.cuisine;
+        setCuisineByRestaurantId((prev) => ({ ...prev, [rid]: c }));
+      }
+      // Always show an Order Preview & ask for confirmation after adding — never auto-place!
+      await runCartPreview(false);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.errorCode === "CART_RESTAURANT_CONFLICT" && !replaceCartFlag) {
+          setReplacePrompt({
+            dish,
+            currentRestaurantName:
+              cart?.restaurant_name ||
+              cart?.restaurant_id ||
+              "another restaurant",
+          });
+        } else {
+          setCartError(formatBlockedCartReason(err.errorCode, err.message));
+        }
+      } else {
+        setCartError(
+          err instanceof Error ? err.message : "Unable to add dish to cart."
+        );
+      }
+    } finally {
+      setCartBusy(false);
+      setDraggingDish(null);
+    }
+  }
+
+  function handleDropDish(parsed: DraggedDishPayload | null) {
+    const target = parsed || draggingDish;
+    setDraggingDish(null);
+    if (!target) return;
+    void handleAddDishToCart(target, false);
+  }
+
+  async function handleConfirmReplaceCart() {
+    if (!replacePrompt) return;
+    const dish = replacePrompt.dish;
+    await handleAddDishToCart(dish, true);
+  }
+
+  async function handleOverrideBudgetAndPreview() {
+    setCartBusy(true);
+    setCartError(null);
+    try {
+      await runCartPreview(true);
+    } finally {
+      setCartBusy(false);
+    }
+  }
+
+  async function handleConfirmCartOrder() {
+    if (!cartPreview || cartBusy || streaming) return;
+    setCartBusy(true);
+    setCartError(null);
+    try {
+      const res = await placeOrder({
+        confirmation_id: cartPreview.confirmationId,
+        override_profile_budget: cartPreview.overrideProfileBudget,
+      });
+      if (
+        !res.ok &&
+        res.error_code === "HIGH_VALUE_SECOND_CONFIRMATION_REQUIRED" &&
+        res.second_confirmation_id
+      ) {
+        setCartPreview({
+          ...cartPreview,
+          confirmationId: res.second_confirmation_id,
+          step: 2,
+          warnings: res.message ? [res.message] : cartPreview.warnings,
+        });
+      } else if (res.ok && res.order) {
+        handleOrderChanged(res.order);
+        setOrderPlacedNotice(res.order);
+        clearCartFlowState();
+        const freshCart = await getCart();
+        setCart(freshCart.cart);
+      } else {
+        setCartPreview(null);
+        setCartError(res.message || "Could not place order.");
+      }
+    } catch (err) {
+      setCartPreview(null);
+      if (err instanceof ApiError) {
+        setCartError(formatBlockedCartReason(err.errorCode, err.message));
+      } else {
+        setCartError(
+          err instanceof Error ? err.message : "Could not place order."
+        );
+      }
+    } finally {
+      setCartBusy(false);
+    }
   }
 
   async function handleUpdateQty(dishId: string, qty: number) {
     setCartBusy(true);
+    clearCartFlowState();
     try {
       const res = await updateCartItemQty(dishId, qty);
       setCart(res.cart);
       setPendingConfirmationStep(0);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setCartError(formatBlockedCartReason(err.errorCode, err.message));
+      }
     } finally {
       setCartBusy(false);
     }
@@ -101,6 +309,7 @@ export default function HomePage() {
 
   async function handleClearCart() {
     setCartBusy(true);
+    clearCartFlowState();
     try {
       const res = await clearCart();
       setCart(res.cart);
@@ -140,7 +349,11 @@ export default function HomePage() {
           setEditNotice(payload.notice);
         }
       },
+      onStatus(msg) {
+        setStatusMessage(msg);
+      },
       onToolCall(tc) {
+        setStatusMessage(null);
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantMsgId
@@ -156,7 +369,6 @@ export default function HomePage() {
         );
       },
       onToolResult(tr) {
-        // Capture restaurant_id -> cuisine from existing MCP tool responses for illustration fallback
         if (tr.ok !== false && tr.result) {
           const discovered: Record<string, string> = {};
           if (
@@ -204,6 +416,7 @@ export default function HomePage() {
         );
       },
       onToken(chunk) {
+        setStatusMessage(null);
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantMsgId ? { ...m, content: m.content + chunk } : m
@@ -211,6 +424,7 @@ export default function HomePage() {
         );
       },
       onDone(payload) {
+        setStatusMessage(null);
         setPendingConfirmationStep(payload.pending_confirmation_step || 0);
         setPendingBudgetOverride(!!payload.pending_budget_override_needed);
         setMessages((prev) =>
@@ -221,6 +435,8 @@ export default function HomePage() {
                   id: payload.message_id || m.id,
                   content: payload.content || m.content,
                   tool_calls: payload.tool_calls || m.tool_calls,
+                  suggested_dishes:
+                    payload.suggested_dishes || m.suggested_dishes,
                   error: false,
                   retryable: false,
                   retryPrompt: undefined,
@@ -232,6 +448,7 @@ export default function HomePage() {
         setStreaming(false);
       },
       onError(errMsg, retryable = true) {
+        setStatusMessage(null);
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantMsgId
@@ -252,6 +469,7 @@ export default function HomePage() {
 
   async function handleSend(text: string) {
     if (!sessionId || streaming) return;
+    clearCartFlowState();
 
     const userMsgId = `u-${Date.now()}`;
     const assistantMsgId = `a-${Date.now()}`;
@@ -272,6 +490,7 @@ export default function HomePage() {
       );
     } finally {
       setStreaming(false);
+      setStatusMessage(null);
     }
   }
 
@@ -307,6 +526,7 @@ export default function HomePage() {
       );
     } finally {
       setStreaming(false);
+      setStatusMessage(null);
     }
   }
 
@@ -329,8 +549,6 @@ export default function HomePage() {
     const tempUserMsgId = `u-edit-${Date.now()}`;
     const assistantMsgId = `a-edit-${Date.now()}`;
 
-    // Remove the edited message and all later messages from the chat view;
-    // keep the Live Cart and Recent Orders intact, and clear pending confirmations.
     setMessages((prev) => [
       ...prev.slice(0, targetIdx),
       { id: tempUserMsgId, role: "user", content: newText },
@@ -338,6 +556,7 @@ export default function HomePage() {
     ]);
     setPendingConfirmationStep(0);
     setPendingBudgetOverride(false);
+    clearCartFlowState();
     setStreaming(true);
 
     try {
@@ -349,6 +568,7 @@ export default function HomePage() {
       );
     } finally {
       setStreaming(false);
+      setStatusMessage(null);
     }
   }
 
@@ -359,6 +579,7 @@ export default function HomePage() {
     }
     setPendingConfirmationStep(0);
     setPendingBudgetOverride(false);
+    clearCartFlowState();
   }
 
   function handleLogout() {
@@ -368,45 +589,48 @@ export default function HomePage() {
 
   if (!profile) {
     return (
-      <div className="flex min-h-screen items-center justify-center text-sm text-slate-500">
+      <div className="flex min-h-screen items-center justify-center bg-[#FAF6EE] text-sm font-medium text-[#6C5F5A]">
         Loading Twiggy Genie...
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-[#FAF6EE] text-[#2B2321]">
+      {/* Bright yellow top brand accent strip */}
+      <div className="h-1.5 w-full bg-[#F4DC6B]" />
+
       {/* Top Bar */}
-      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3">
+      <header className="sticky top-0 z-10 border-b border-[#E6DDD0] bg-[#FFFDF8]/95 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-2">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-600 text-white">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#F4DC6B] text-[#2B2321]">
                 <Sparkles className="h-4 w-4" />
               </div>
-              <span className="text-base font-bold text-slate-900">
+              <span className="font-display text-base font-extrabold text-[#2B2321]">
                 Twiggy Genie
               </span>
             </div>
             <div className="hidden items-center gap-1.5 text-xs md:flex">
-              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-medium text-slate-700">
+              <span className="rounded-full bg-[#FAF6EE] px-2.5 py-0.5 font-semibold text-[#2B2321] ring-1 ring-[#E6DDD0]">
                 {profile.city}
               </span>
-              <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-medium text-emerald-800">
+              <span className="rounded-full bg-[#EAF6EE] px-2.5 py-0.5 font-semibold text-[#246A47]">
                 {profile.diet}
               </span>
               {profile.allergens.length > 0 && (
-                <span className="rounded-full bg-rose-100 px-2.5 py-0.5 font-medium text-rose-800">
+                <span className="rounded-full bg-[#FCECE9] px-2.5 py-0.5 font-semibold text-[#B43B2E]">
                   no {profile.allergens.join(", ")}
                 </span>
               )}
               {profile.disliked_foods && profile.disliked_foods.length > 0 && (
-                <span className="rounded-full bg-slate-200 px-2.5 py-0.5 font-medium text-slate-700">
+                <span className="rounded-full bg-[#F3ECDC] px-2.5 py-0.5 font-semibold text-[#2B2321]">
                   skip {profile.disliked_foods.join(", ")}
                 </span>
               )}
               {profile.default_budget && (
-                <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-medium text-amber-800">
+                <span className="rounded-full bg-[#FBF2C4] px-2.5 py-0.5 font-semibold text-[#8A5A00]">
                   budget ₹{profile.default_budget}
                 </span>
               )}
@@ -417,24 +641,24 @@ export default function HomePage() {
             <button
               type="button"
               onClick={startNewChat}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+              className="btn-lift inline-flex items-center gap-1 rounded-full border border-[#E6DDD0] bg-white px-3 py-1.5 font-bold text-[#2B2321] hover:bg-[#FBF2C4]"
             >
               <Plus className="h-3.5 w-3.5" />
               New Chat
             </button>
             <Link
               href="/profile"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+              className="btn-lift inline-flex items-center gap-1 rounded-full border border-[#E6DDD0] bg-white px-3 py-1.5 font-bold text-[#2B2321] hover:bg-[#FAF6EE]"
             >
               <UserIcon className="h-3.5 w-3.5" />
-              Profile & MCP
+              Profile &amp; MCP
             </Link>
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-700"
+              className="btn-lift inline-flex items-center gap-1 rounded-full bg-[#2B2321] px-3 py-1.5 font-bold text-[#FAF6EE] hover:bg-[#3F3431]"
             >
-              <LogOut className="h-3.5 w-3.5" />
+              <LogOut className="h-3.5 w-3.5 text-[#F4DC6B]" />
               Logout
             </button>
           </div>
@@ -447,6 +671,8 @@ export default function HomePage() {
           <ChatPanel
             messages={messages}
             streaming={streaming}
+            cartBusy={cartBusy}
+            statusMessage={statusMessage}
             pendingConfirmationStep={pendingConfirmationStep}
             pendingBudgetOverride={pendingBudgetOverride}
             editNotice={editNotice}
@@ -455,6 +681,9 @@ export default function HomePage() {
             onEditMessage={handleEditMessage}
             onRetryMessage={handleRetryMessage}
             onOrderChanged={handleOrderChanged}
+            onAddDish={(dish) => void handleAddDishToCart(dish, false)}
+            onDishDragStart={(dish) => setDraggingDish(dish)}
+            onDishDragEnd={() => setDraggingDish(null)}
           />
         </section>
 
@@ -477,31 +706,49 @@ export default function HomePage() {
                 : undefined
             }
             busy={cartBusy || streaming}
+            isDraggingDish={draggingDish !== null}
+            cartError={cartError}
+            replacePrompt={replacePrompt}
+            cartPreview={cartPreview}
+            previewBudgetOverrideMessage={previewBudgetOverrideMessage}
+            orderPlacedNotice={orderPlacedNotice}
             onUpdateQty={handleUpdateQty}
             onClear={handleClearCart}
+            onDropDish={handleDropDish}
+            onDismissCartError={() => setCartError(null)}
+            onConfirmReplaceCart={() => void handleConfirmReplaceCart()}
+            onCancelReplaceCart={() => setReplacePrompt(null)}
+            onOverrideBudgetAndPreview={() =>
+              void handleOverrideBudgetAndPreview()
+            }
+            onConfirmCartOrder={() => void handleConfirmCartOrder()}
+            onDismissCartPreview={() => setCartPreview(null)}
+            onDismissOrderPlacedNotice={() => setOrderPlacedNotice(null)}
           />
 
           {/* Recent Orders */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="rounded-3xl border border-[#E6DDD0] bg-white p-4 shadow-xs">
             <div className="mb-2 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <History className="h-4 w-4 text-slate-500" />
-                <h2 className="text-sm font-semibold text-slate-900">
+                <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-[#FAF6EE] text-[#2B2321]">
+                  <History className="h-3.5 w-3.5" />
+                </span>
+                <h2 className="font-display text-sm font-extrabold text-[#2B2321]">
                   Recent Orders
                 </h2>
               </div>
               {orders.length > 0 && (
-                <span className="text-[10px] text-slate-400">
+                <span className="text-[10px] text-[#8A7B74]">
                   Illustrative image
                 </span>
               )}
             </div>
             {orders.length === 0 ? (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-[#6C5F5A]">
                 No past orders yet. Once you order, Genie remembers your usuals.
               </p>
             ) : (
-              <ul className="divide-y divide-slate-100 text-xs">
+              <ul className="divide-y divide-[#E6DDD0] text-xs">
                 {orders.slice(0, 5).map((ord) => (
                   <li key={ord.id} className="flex items-center gap-2.5 py-2.5">
                     <DishIllustration
@@ -510,17 +757,17 @@ export default function HomePage() {
                       size="sm"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2 font-semibold text-slate-800">
+                      <div className="flex items-center justify-between gap-2 font-bold text-[#2B2321]">
                         <span className="truncate">{ord.restaurant_name}</span>
                         <span className="shrink-0">₹{ord.total_rupees}</span>
                       </div>
-                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-[#6C5F5A]">
                         <span className="truncate">
                           {ord.items
                             .map((i) => `${i.quantity}x ${i.dish_name}`)
                             .join(", ")}
                         </span>
-                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium">
+                        <span className="shrink-0 rounded-full bg-[#FBF2C4] px-2 py-0.5 text-[10px] font-bold text-[#2B2321]">
                           {ord.status}
                         </span>
                       </div>

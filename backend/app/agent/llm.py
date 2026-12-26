@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,13 +16,55 @@ import httpx
 
 from app.config import Settings, get_settings
 
+logger = logging.getLogger("twiggy.llm")
 
-class LLMServiceBusyError(RuntimeError):
+# Optional per-turn status callback so Genie can stream "Genie is waiting a moment..."
+# immediately while sleeping on a short 429 retry-after delay.
+retry_status_notifier: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "retry_status_notifier", default=None
+)
+
+SHORT_RETRY_WAIT_SEC = 8.0
+
+
+class LLMProviderError(RuntimeError):
+    """Raised when an LLM provider fails (HTTP error, auth/model error, or transport error)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "unknown",
+        model: str = "unknown",
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.model = model
+        self.status_code = status_code
+
+
+class LLMServiceBusyError(LLMProviderError):
     """Raised when the LLM provider is rate-limited (429), overloaded, or timed out."""
 
 
+def _extract_error_code(resp: httpx.Response) -> str:
+    """Return a short non-sensitive error code from provider JSON without URLs or secrets."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return f"http_{resp.status_code}"
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            code = err.get("code") or err.get("status") or err.get("type")
+            if code:
+                return str(code)
+    return f"http_{resp.status_code}"
+
+
 def _parse_retry_delay_seconds(resp: httpx.Response) -> float | None:
-    """Extract server-requested retry delay from Retry-After header or Gemini JSON body."""
+    """Extract server-requested retry delay from Retry-After header or JSON error body."""
     header = resp.headers.get("retry-after")
     if header:
         cleaned = header.strip()
@@ -45,7 +90,14 @@ def _parse_retry_delay_seconds(resp: httpx.Response) -> float | None:
                             return max(0.0, float(m.group(1)))
             msg = err.get("message")
             if isinstance(msg, str):
-                m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
+                m_ms = re.search(
+                    r"(?:retry|try\s+again)\s+in\s+(\d+(?:\.\d+)?)ms", msg, re.IGNORECASE
+                )
+                if m_ms:
+                    return max(0.0, float(m_ms.group(1)) / 1000.0)
+                m = re.search(
+                    r"(?:retry|try\s+again)\s+in\s+(\d+(?:\.\d+)?)s", msg, re.IGNORECASE
+                )
                 if m:
                     return max(0.0, float(m.group(1)))
     return None
@@ -56,46 +108,124 @@ async def _post_with_retry(
     *,
     json_body: dict[str, Any],
     headers: dict[str, str] | None = None,
-    max_retries: int = 2,
-    total_timeout_sec: float = 20.0,
+    provider_name: str = "unknown",
+    model: str = "unknown",
+    max_retries: int = 1,
+    max_wait_sec: float = SHORT_RETRY_WAIT_SEC,
+    total_timeout_sec: float = 15.0,
 ) -> dict[str, Any]:
-    """POST with at most `max_retries` retries, respecting server retry delay & total time limit."""
+    """POST with bounded retries, respecting short server retry-after & total time limit.
+
+    Logs provider, model, attempt, and status code without ever logging API keys or raw URLs.
+    """
     deadline = time.monotonic() + total_timeout_sec
     total_attempts = 1 + max(0, max_retries)
 
     for attempt in range(total_attempts):
         remaining = deadline - time.monotonic()
         if remaining <= 0.5:
-            raise LLMServiceBusyError("LLM request exceeded total retry time limit.")
+            logger.warning(
+                "LLM call aborted provider=%s model=%s attempt=%d status=timeout_budget_exceeded",
+                provider_name,
+                model,
+                attempt + 1,
+            )
+            raise LLMServiceBusyError(
+                "LLM request exceeded total retry time limit.",
+                provider=provider_name,
+                model=model,
+                status_code=408,
+            )
 
-        per_req_timeout = min(15.0, remaining)
+        per_req_timeout = min(12.0, remaining)
         try:
             async with httpx.AsyncClient(timeout=per_req_timeout) as client:
                 resp = await client.post(url, headers=headers, json=json_body)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            kind = "timeout" if isinstance(exc, httpx.TimeoutException) else "network_error"
+            logger.warning(
+                "LLM request failed provider=%s model=%s attempt=%d status=%s",
+                provider_name,
+                model,
+                attempt + 1,
+                kind,
+            )
             if attempt < max_retries:
                 wait_sec = min(1.5 * (attempt + 1), max(0.0, deadline - time.monotonic() - 1.0))
                 if wait_sec > 0:
                     await asyncio.sleep(wait_sec)
                     continue
-            raise LLMServiceBusyError(f"LLM transport busy/timeout: {exc}") from exc
+            raise LLMServiceBusyError(
+                f"LLM provider {provider_name} timed out or had a network error.",
+                provider=provider_name,
+                model=model,
+                status_code=504,
+            ) from exc
+
+        if 200 <= resp.status_code < 300:
+            logger.info(
+                "LLM request provider=%s model=%s attempt=%d status=%d",
+                provider_name,
+                model,
+                attempt + 1,
+                resp.status_code,
+            )
+            return dict(resp.json())
 
         if resp.status_code in (429, 502, 503, 504):
+            err_code = _extract_error_code(resp)
+            server_delay = _parse_retry_delay_seconds(resp)
+            logger.warning(
+                "LLM request busy provider=%s model=%s attempt=%d status=%d code=%s retry_after=%s",
+                provider_name,
+                model,
+                attempt + 1,
+                resp.status_code,
+                err_code,
+                f"{server_delay:.2f}s" if server_delay is not None else "none",
+            )
             if attempt < max_retries:
-                server_delay = _parse_retry_delay_seconds(resp)
                 wait_sec = server_delay if server_delay is not None else 1.5 * (attempt + 1)
                 remaining_after = deadline - time.monotonic()
-                # Respect server retry delay ONLY if it fits within our total time budget.
-                if wait_sec <= max(0.0, remaining_after - 1.0):
+                # Only wait and retry when retry-after is short and fits inside total budget.
+                if wait_sec <= max_wait_sec and wait_sec <= max(0.0, remaining_after - 1.0):
                     if wait_sec > 0:
+                        if resp.status_code == 429:
+                            notifier = retry_status_notifier.get()
+                            if notifier is not None:
+                                notifier("Genie is waiting a moment...")
                         await asyncio.sleep(wait_sec)
                     continue
-            raise LLMServiceBusyError(f"LLM service returned HTTP {resp.status_code}.")
+            raise LLMServiceBusyError(
+                f"LLM provider {provider_name} returned HTTP {resp.status_code}.",
+                provider=provider_name,
+                model=model,
+                status_code=resp.status_code,
+            )
 
-        resp.raise_for_status()
-        return dict(resp.json())
+        # Non-retryable provider error (e.g., 401 Unauthorized, 404 model_not_found, 400).
+        err_code = _extract_error_code(resp)
+        logger.error(
+            "LLM request error provider=%s model=%s attempt=%d status=%d code=%s",
+            provider_name,
+            model,
+            attempt + 1,
+            resp.status_code,
+            err_code,
+        )
+        raise LLMProviderError(
+            f"LLM provider {provider_name} failed with HTTP {resp.status_code} ({err_code}).",
+            provider=provider_name,
+            model=model,
+            status_code=resp.status_code,
+        )
 
-    raise LLMServiceBusyError("LLM service is busy after retries.")
+    raise LLMServiceBusyError(
+        f"LLM provider {provider_name} is busy after retries.",
+        provider=provider_name,
+        model=model,
+        status_code=429,
+    )
 
 # Approximate USD per 1M tokens for cost reporting in evals/metrics.
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
@@ -105,6 +235,8 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "llama-3.3-70b-versatile": (0.59, 0.79),
     "llama-3.1-8b-instant": (0.05, 0.08),
     "openai/gpt-oss-120b": (0.15, 0.60),
+    "openai/gpt-oss-20b": (0.075, 0.30),
+    "qwen/qwen3.8-27b": (0.15, 0.60),
 }
 
 
@@ -126,6 +258,8 @@ class LLMResponse:
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
+    finish_reason: str = ""
     model: str = ""
     raw_assistant_parts: list[dict[str, Any]] | None = None
 
@@ -208,11 +342,19 @@ def _sanitize_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 class GeminiProvider(LLMProvider):
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+    provider_name = "gemini"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        max_output_tokens: int = 1024,
+    ) -> None:
         if not api_key:
-            raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini")
+            raise ValueError("GEMINI_API_KEY is required when using Gemini")
         self.api_key = api_key
         self.model = model
+        self.max_output_tokens = max_output_tokens
 
     async def complete(
         self,
@@ -278,7 +420,10 @@ class GeminiProvider(LLMProvider):
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
-            "generationConfig": {"temperature": 0.2},
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": self.max_output_tokens,
+            },
         }
         if declarations:
             body["tools"] = [{"functionDeclarations": declarations}]
@@ -291,10 +436,16 @@ class GeminiProvider(LLMProvider):
             url,
             headers={"x-goog-api-key": self.api_key},
             json_body=body,
+            provider_name=self.provider_name,
+            model=self.model,
+            max_retries=1,
+            max_wait_sec=SHORT_RETRY_WAIT_SEC,
+            total_timeout_sec=14.0,
         )
 
         candidates = data.get("candidates") or []
         parts_out = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+        finish_reason = str(candidates[0].get("finishReason") or "") if candidates else ""
 
         text_chunks: list[str] = []
         tool_calls: list[LLMToolCall] = []
@@ -311,23 +462,50 @@ class GeminiProvider(LLMProvider):
                     )
                 )
 
+        text_out = "".join(text_chunks).strip()
         usage = data.get("usageMetadata") or {}
+        in_tok = int(usage.get("promptTokenCount") or 0)
+        out_tok = int(usage.get("candidatesTokenCount") or 0)
+        reason_tok = int(usage.get("thoughtsTokenCount") or 0)
+        logger.info(
+            "LLM usage provider=%s model=%s finish_reason=%s content_len=%d tool_calls=%d "
+            "input_tokens=%d output_tokens=%d reasoning_tokens=%d total_tokens=%d",
+            self.provider_name,
+            self.model,
+            finish_reason or "unknown",
+            len(text_out),
+            len(tool_calls),
+            in_tok,
+            out_tok,
+            reason_tok,
+            in_tok + out_tok,
+        )
         return LLMResponse(
-            text="".join(text_chunks).strip(),
+            text=text_out,
             tool_calls=tool_calls,
-            input_tokens=int(usage.get("promptTokenCount") or 0),
-            output_tokens=int(usage.get("candidatesTokenCount") or 0),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            reasoning_tokens=reason_tok,
+            finish_reason=finish_reason,
             model=self.model,
             raw_assistant_parts=parts_out,
         )
 
 
 class GroqProvider(LLMProvider):
-    def __init__(self, api_key: str, model: str = "llama-3.3-70b-versatile") -> None:
+    provider_name = "groq"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "openai/gpt-oss-120b",
+        max_output_tokens: int = 1024,
+    ) -> None:
         if not api_key:
-            raise ValueError("GROQ_API_KEY is required when LLM_PROVIDER=groq")
+            raise ValueError("GROQ_API_KEY is required when using Groq")
         self.api_key = api_key
         self.model = model
+        self.max_output_tokens = max_output_tokens
 
     async def complete(
         self,
@@ -384,7 +562,12 @@ class GroqProvider(LLMProvider):
             "model": self.model,
             "messages": openai_messages,
             "temperature": 0.2,
+            "max_tokens": self.max_output_tokens,
         }
+        # Keep gpt-oss reasoning concise so reasoning_tokens do not exhaust max_tokens
+        # before emitting tool_calls or the final user-facing reply.
+        if "gpt-oss" in self.model.lower():
+            body["reasoning_effort"] = "low"
         if openai_tools:
             body["tools"] = openai_tools
             body["tool_choice"] = "auto"
@@ -393,9 +576,15 @@ class GroqProvider(LLMProvider):
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {self.api_key}"},
             json_body=body,
+            provider_name=self.provider_name,
+            model=self.model,
+            max_retries=1,
+            max_wait_sec=SHORT_RETRY_WAIT_SEC,
+            total_timeout_sec=14.0,
         )
 
         choice = (data.get("choices") or [{}])[0]
+        finish_reason = str(choice.get("finish_reason") or "")
         message = choice.get("message") or {}
         tool_calls: list[LLMToolCall] = []
         for tc in message.get("tool_calls") or []:
@@ -413,22 +602,56 @@ class GroqProvider(LLMProvider):
                 )
             )
 
+        text_out = (message.get("content") or "").strip()
         usage = data.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("completion_tokens") or 0)
+        details = usage.get("completion_tokens_details") or {}
+        reason_tok = int(details.get("reasoning_tokens") or 0)
+        logger.info(
+            "LLM usage provider=%s model=%s finish_reason=%s content_len=%d tool_calls=%d "
+            "input_tokens=%d output_tokens=%d reasoning_tokens=%d total_tokens=%d",
+            self.provider_name,
+            self.model,
+            finish_reason or "unknown",
+            len(text_out),
+            len(tool_calls),
+            in_tok,
+            out_tok,
+            reason_tok,
+            in_tok + out_tok,
+        )
         return LLMResponse(
-            text=(message.get("content") or "").strip(),
+            text=text_out,
             tool_calls=tool_calls,
-            input_tokens=int(usage.get("prompt_tokens") or 0),
-            output_tokens=int(usage.get("completion_tokens") or 0),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            reasoning_tokens=reason_tok,
+            finish_reason=finish_reason,
             model=self.model,
         )
 
 
 class FallbackLLMProvider(LLMProvider):
-    """Calls primary provider; falls back to secondary provider when primary is busy/429."""
+    """Tries an ordered chain of providers, falling back on any LLMProviderError."""
 
-    def __init__(self, primary: LLMProvider, fallback: LLMProvider | None = None) -> None:
-        self.primary = primary
-        self.fallback = fallback
+    def __init__(
+        self,
+        primary: LLMProvider | None = None,
+        fallback: LLMProvider | None = None,
+        *,
+        providers: list[LLMProvider] | None = None,
+    ) -> None:
+        if providers is not None:
+            if not providers:
+                raise ValueError("FallbackLLMProvider requires at least one provider")
+            self.providers = list(providers)
+        else:
+            if primary is None:
+                raise ValueError("FallbackLLMProvider requires primary or providers")
+            self.providers = [primary] + ([fallback] if fallback is not None else [])
+        self.primary = self.providers[0]
+        self.fallback = self.providers[1] if len(self.providers) > 1 else None
 
     async def complete(
         self,
@@ -437,20 +660,43 @@ class FallbackLLMProvider(LLMProvider):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
-        try:
-            return await self.primary.complete(
-                system_prompt=system_prompt,
-                messages=messages,
-                tools=tools,
-            )
-        except LLMServiceBusyError:
-            if self.fallback is None:
-                raise
-            return await self.fallback.complete(
-                system_prompt=system_prompt,
-                messages=messages,
-                tools=tools,
-            )
+        last_err: LLMProviderError | None = None
+        saw_busy = False
+        for idx, prov in enumerate(self.providers):
+            try:
+                return await prov.complete(
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    tools=tools,
+                )
+            except LLMProviderError as exc:
+                last_err = exc
+                if isinstance(exc, LLMServiceBusyError):
+                    saw_busy = True
+                if idx + 1 >= len(self.providers):
+                    if saw_busy and not isinstance(exc, LLMServiceBusyError):
+                        raise LLMServiceBusyError(
+                            str(exc),
+                            provider=exc.provider,
+                            model=exc.model,
+                            status_code=exc.status_code,
+                        ) from exc
+                    raise
+                nxt = self.providers[idx + 1]
+                cur_name = getattr(prov, "provider_name", type(prov).__name__)
+                cur_model = getattr(prov, "model", "unknown")
+                nxt_name = getattr(nxt, "provider_name", type(nxt).__name__)
+                nxt_model = getattr(nxt, "model", "unknown")
+                logger.warning(
+                    "LLM fallback from=%s(%s) status=%s -> to=%s(%s)",
+                    cur_name,
+                    cur_model,
+                    exc.status_code or "error",
+                    nxt_name,
+                    nxt_model,
+                )
+        assert last_err is not None
+        raise last_err
 
 
 _provider_override: LLMProvider | None = None
@@ -462,31 +708,58 @@ def set_llm_provider_override(provider: LLMProvider | None) -> None:
     _provider_override = provider
 
 
+def _build_groq_providers(cfg: Settings) -> list[LLMProvider]:
+    if not cfg.groq_api_key:
+        return []
+    chain: list[LLMProvider] = [
+        GroqProvider(
+            api_key=cfg.groq_api_key,
+            model=cfg.groq_model,
+            max_output_tokens=cfg.llm_max_output_tokens,
+        )
+    ]
+    fb_model = (cfg.groq_fallback_model or "").strip()
+    if fb_model and fb_model != cfg.groq_model.strip():
+        chain.append(
+            GroqProvider(
+                api_key=cfg.groq_api_key,
+                model=fb_model,
+                max_output_tokens=cfg.llm_max_output_tokens,
+            )
+        )
+    return chain
+
+
 def get_llm_provider(settings: Settings | None = None) -> LLMProvider:
     if _provider_override is not None:
         return _provider_override
     cfg = settings or get_settings()
-    provider_name = cfg.llm_provider.strip().lower()
-    if provider_name == "groq":
-        primary: LLMProvider = GroqProvider(api_key=cfg.groq_api_key, model=cfg.groq_model)
-        fallback: LLMProvider | None = (
-            GeminiProvider(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
-            if cfg.gemini_api_key
-            else None
+    provider_name = (cfg.llm_provider or "groq").strip().lower()
+    groq_chain = _build_groq_providers(cfg)
+    gemini_list: list[LLMProvider] = (
+        [
+            GeminiProvider(
+                api_key=cfg.gemini_api_key,
+                model=cfg.gemini_model,
+                max_output_tokens=cfg.llm_max_output_tokens,
+            )
+        ]
+        if cfg.gemini_api_key
+        else []
+    )
+
+    if provider_name == "gemini":
+        ordered = [*gemini_list, *groq_chain]
+    else:
+        # Default fallback order: main Groq model -> second free Groq model -> Gemini free tier.
+        ordered = [*groq_chain, *gemini_list]
+
+    if not ordered:
+        raise LLMProviderError(
+            "No LLM API key configured.",
+            provider=provider_name,
+            model=cfg.groq_model if provider_name != "gemini" else cfg.gemini_model,
         )
-        return FallbackLLMProvider(primary=primary, fallback=fallback) if fallback else primary
-
-    # Default: Gemini primary, automatic fallback to Groq when GROQ_API_KEY is configured.
-    if cfg.gemini_api_key:
-        primary = GeminiProvider(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
-        fallback = (
-            GroqProvider(api_key=cfg.groq_api_key, model=cfg.groq_model)
-            if cfg.groq_api_key
-            else None
-        )
-        return FallbackLLMProvider(primary=primary, fallback=fallback) if fallback else primary
-
-    if cfg.groq_api_key:
-        return GroqProvider(api_key=cfg.groq_api_key, model=cfg.groq_model)
-
-    return GeminiProvider(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+    if len(ordered) == 1:
+        return ordered[0]
+    return FallbackLLMProvider(providers=ordered)

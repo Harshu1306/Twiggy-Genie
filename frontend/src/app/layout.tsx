@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Twiggy Genie — AI Food Ordering Assistant",
+  title: "Twiggy Genie — Food ordering, just ask",
   description:
-    "Order food safely across 6 Indian cities with Twiggy Genie, powered by the Twiggy MCP server.",
+    "Order food safely across 6 cities, 120 restaurants, and 3,000 dishes with Twiggy Genie.",
 };
 
 export default function RootLayout({
@@ -14,7 +14,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen antialiased">{children}</body>
+      <body className="min-h-screen bg-[#FAF6EE] text-[#2B2321] antialiased selection:bg-[#F4DC6B] selection:text-[#2B2321]">
+        {children}
+      </body>
     </html>
   );
 }

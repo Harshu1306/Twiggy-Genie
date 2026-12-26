@@ -1,4 +1,4 @@
-import type { ToolTraceItem } from "./types";
+import type { ServerSuggestedDish, ToolTraceItem } from "./types";
 
 export type DishIllustrationKey =
   | "biryani"
@@ -131,21 +131,123 @@ export interface SuggestedDishCard {
   dishId: string;
   dishName: string;
   price: number;
+  etaMinutes?: number;
   vegType?: string;
+  jainFriendly?: boolean;
   spiceLevel?: number;
+  restaurantId?: string;
   restaurantName?: string;
   cuisine?: string;
   quantity?: number;
+  isAlternative?: boolean;
+}
+
+function baseDishName(name: string): string {
+  return name.replace(/\s*\([^)]*\)\s*$/, "").trim().toLowerCase();
+}
+
+const REQUESTED_DISH_TERMS = [
+  "prawn curry",
+  "egg fried rice",
+  "fried rice",
+  "hakka noodles",
+  "masala dosa",
+  "paneer biryani",
+  "chicken biryani",
+  "mutton biryani",
+  "egg biryani",
+  "biryani",
+  "dosa",
+  "idli",
+  "upma",
+  "thali",
+  "khichdi",
+  "dal makhani",
+  "kadai paneer",
+  "chilli paneer",
+  "chole bhature",
+  "paratha",
+  "manchurian",
+  "noodles",
+  "gulab jamun",
+  "rasmalai",
+  "brownie",
+  "custard",
+  "chikki",
+  "vada pav",
+  "pav bhaji",
+  "dabeli",
+  "bhel puri",
+  "pani puri",
+  "kathi roll",
+  "fish fry",
+  "crab masala",
+  "salad",
+  "paneer",
+  "curry",
+];
+
+const SNACK_PROMPT_RE =
+  /\b(?:snack|snacks|snacking|nashta|nasta|chaat|street food|dabeli|vada pav|pav bhaji|bhel|pani puri|sev puri|dahi puri|samosa|kachori|pakora|pakoda|bhajji|medu vada|kathi roll|quick bite|evening bite|tea[- ]time)\b/i;
+
+const SNACK_DISH_RE =
+  /\b(?:dabeli|vada pav|bhel|pani puri|sev puri|dahi puri|chaat|samosa|kachori|pakora|pakoda|bhajji|medu vada|kathi roll|spring roll|momo|fries|tikki|cutlet|pav bhaji|sandwich|puff|nachos)\b/i;
+
+const MAIN_MEAL_DISH_RE =
+  /\b(?:biryani|thali|rice|pulao|pulav|khichdi|dosa|idli|upma|uttapam|pongal|noodles|curry|masala|dal|chole|bhature|paratha|roti|naan|kulcha|meals?|bowl|chettinad|paneer|korma|manchurian|chicken|mutton|fish|crab|prawn|salad)\b/i;
+
+function isSnackDishCard(card: SuggestedDishCard): boolean {
+  const name = card.dishName.toLowerCase();
+  const cuisine = (card.cuisine || "").trim().toLowerCase();
+  if (SNACK_DISH_RE.test(name)) return true;
+  if (MAIN_MEAL_DISH_RE.test(name)) return false;
+  return cuisine === "street food" || cuisine === "snacks" || cuisine === "chaat";
+}
+
+function detectRequestedDishTerm(userPrompt?: string): string | null {
+  const low = (userPrompt || "").trim().toLowerCase();
+  if (!low) return null;
+  for (const term of REQUESTED_DISH_TERMS) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}s?\\b`, "i").test(low)) {
+      return term;
+    }
+  }
+  return null;
 }
 
 /**
- * Extract menu suggestions or previewed dishes from an assistant message's MCP tool trace
- * without changing any backend API or MCP tool schema.
+ * Build dish suggestion cards directly from MCP tool results (by dish_id), not by
+ * fragile text parsing, so every phrasing and diet (including Jain) renders cards.
  */
 export function extractSuggestedDishes(
   toolCalls?: ToolTraceItem[],
-  assistantText?: string
+  assistantText?: string,
+  userPrompt?: string,
+  serverSuggestedDishes?: ServerSuggestedDish[]
 ): SuggestedDishCard[] {
+  // 0. Prefer structured suggested_dishes built by the backend directly from tool results (by dish_id)
+  if (serverSuggestedDishes && serverSuggestedDishes.length > 0) {
+    return serverSuggestedDishes.slice(0, 4).map((d) => ({
+      dishId: String(d.dish_id || ""),
+      dishName: String(d.name || ""),
+      price: Number(d.price || 0),
+      etaMinutes:
+        typeof d.estimated_eta_minutes === "number"
+          ? d.estimated_eta_minutes
+          : undefined,
+      vegType: typeof d.veg_type === "string" ? d.veg_type : undefined,
+      jainFriendly: d.jain_friendly === true,
+      spiceLevel: typeof d.spice_level === "number" ? d.spice_level : undefined,
+      restaurantId:
+        typeof d.restaurant_id === "string" ? d.restaurant_id : undefined,
+      restaurantName:
+        typeof d.restaurant_name === "string" ? d.restaurant_name : undefined,
+      cuisine: typeof d.cuisine === "string" ? d.cuisine : undefined,
+      isAlternative: d.is_alternative ? true : undefined,
+    }));
+  }
+
   if (!toolCalls || toolCalls.length === 0) return [];
 
   // Map restaurant_id -> { name, cuisine } from search_restaurants / get_menu calls
@@ -195,9 +297,17 @@ export function extractSuggestedDishes(
           dishId: String(it.dish_id || ""),
           dishName: String(it.dish_name || ""),
           price: Number(it.unit_price || 0),
+          etaMinutes:
+            typeof it.estimated_eta_minutes === "number"
+              ? it.estimated_eta_minutes
+              : typeof cart.estimated_eta_minutes === "number"
+              ? cart.estimated_eta_minutes
+              : undefined,
           vegType: typeof it.veg_type === "string" ? it.veg_type : undefined,
+          jainFriendly: it.jain_friendly === true,
           spiceLevel:
             typeof it.spice_level === "number" ? it.spice_level : undefined,
+          restaurantId: rid || undefined,
           restaurantName: rName,
           cuisine: meta?.cuisine,
           quantity: typeof it.quantity === "number" ? it.quantity : undefined,
@@ -206,46 +316,240 @@ export function extractSuggestedDishes(
     }
   }
 
-  // 2. Otherwise surface safe menu suggestions from get_menu (prioritizing dishes mentioned in text)
-  const menuDishes: SuggestedDishCard[] = [];
-  const seen = new Set<string>();
+  // 2. Collect safe dishes by dish_id from get_menu AND search_restaurants matching_dishes
+  const candidateDishes: SuggestedDishCard[] = [];
+  const seenIds = new Set<string>();
   const lowerReply = (assistantText || "").toLowerCase();
 
-  for (const tc of toolCalls) {
-    if (tc.ok === false || tc.name !== "get_menu" || !tc.result) continue;
-    const rest = tc.result.restaurant as Record<string, unknown> | undefined;
-    const rName = typeof rest?.name === "string" ? rest.name : undefined;
-    const cuisine = typeof rest?.cuisine === "string" ? rest.cuisine : undefined;
-    const dishes = Array.isArray(tc.result.dishes)
-      ? (tc.result.dishes as Record<string, unknown>[])
-      : [];
+  const pushCard = (card: SuggestedDishCard) => {
+    if (!card.dishId || !card.dishName || seenIds.has(card.dishId)) return;
+    seenIds.add(card.dishId);
+    candidateDishes.push(card);
+  };
 
-    for (const d of dishes) {
-      if (d.is_safe_for_user === false) continue;
-      const did = String(d.id || "");
-      const dName = String(d.name || "");
-      if (!did || !dName || seen.has(dName.toLowerCase())) continue;
-      seen.add(dName.toLowerCase());
-      menuDishes.push({
-        dishId: did,
-        dishName: dName,
-        price: Number(d.price || 0),
-        vegType: typeof d.veg_type === "string" ? d.veg_type : undefined,
-        spiceLevel:
-          typeof d.spice_level === "number" ? d.spice_level : undefined,
-        restaurantName: rName,
-        cuisine,
-      });
+  for (const tc of toolCalls) {
+    if (tc.ok === false || !tc.result) continue;
+    if (tc.name === "get_menu") {
+      const rest = tc.result.restaurant as Record<string, unknown> | undefined;
+      if (rest?.is_open === false) continue;
+      const rId = typeof rest?.id === "string" ? rest.id : undefined;
+      const rName = typeof rest?.name === "string" ? rest.name : undefined;
+      const cuisine = typeof rest?.cuisine === "string" ? rest.cuisine : undefined;
+      const dishes = Array.isArray(tc.result.dishes)
+        ? (tc.result.dishes as Record<string, unknown>[])
+        : [];
+      for (const d of dishes) {
+        if (d.is_safe_for_user === false) continue;
+        pushCard({
+          dishId: String(d.id || ""),
+          dishName: String(d.name || ""),
+          price: Number(d.price || 0),
+          etaMinutes:
+            typeof d.estimated_eta_minutes === "number"
+              ? d.estimated_eta_minutes
+              : undefined,
+          vegType: typeof d.veg_type === "string" ? d.veg_type : undefined,
+          jainFriendly: d.jain_friendly === true,
+          spiceLevel:
+            typeof d.spice_level === "number" ? d.spice_level : undefined,
+          restaurantId: rId,
+          restaurantName: rName,
+          cuisine,
+        });
+      }
+    } else if (
+      tc.name === "search_restaurants" &&
+      Array.isArray(tc.result.restaurants)
+    ) {
+      for (const r of tc.result.restaurants as Record<string, unknown>[]) {
+        if (r.is_open === false) continue;
+        const rId = typeof r.id === "string" ? r.id : undefined;
+        const rName = typeof r.name === "string" ? r.name : undefined;
+        const cuisine = typeof r.cuisine === "string" ? r.cuisine : undefined;
+        const matched = Array.isArray(r.matching_dishes)
+          ? (r.matching_dishes as Record<string, unknown>[])
+          : [];
+        for (const d of matched) {
+          pushCard({
+            dishId: String(d.dish_id || d.id || ""),
+            dishName: String(d.name || ""),
+            price: Number(d.price || 0),
+            etaMinutes:
+              typeof d.estimated_eta_minutes === "number"
+                ? d.estimated_eta_minutes
+                : undefined,
+            vegType: typeof d.veg_type === "string" ? d.veg_type : undefined,
+            jainFriendly: d.jain_friendly === true,
+            spiceLevel:
+              typeof d.spice_level === "number" ? d.spice_level : undefined,
+            restaurantId: rId,
+            restaurantName: rName,
+            cuisine,
+          });
+        }
+      }
     }
   }
 
-  if (menuDishes.length === 0) return [];
+  if (candidateDishes.length === 0) return [];
+  if (!lowerReply.trim()) return [];
 
-  const mentioned = lowerReply
-    ? menuDishes.filter((d) => lowerReply.includes(d.dishName.toLowerCase()))
-    : [];
-  if (mentioned.length > 0) {
-    return mentioned.slice(0, 4);
+  const mentionsDish = (card: SuggestedDishCard) => {
+    const full = card.dishName.toLowerCase();
+    const base = baseDishName(card.dishName);
+    return (
+      lowerReply.includes(full) || (base.length >= 3 && lowerReply.includes(base))
+    );
+  };
+
+  // If the user explicitly named a dish (e.g. "biryani"), show cards ONLY for matching dishes,
+  // or for clearly labelled "Alternatives".
+  const requestedTerm = detectRequestedDishTerm(userPrompt);
+  if (requestedTerm) {
+    const exactMatches = candidateDishes.filter((d) =>
+      d.dishName.toLowerCase().includes(requestedTerm)
+    );
+    if (exactMatches.length > 0) {
+      const mentioned = exactMatches.filter(mentionsDish);
+      return (mentioned.length > 0 ? mentioned : exactMatches).slice(0, 3);
+    }
+    if (!/\balternatives?\b/i.test(lowerReply)) {
+      return [];
+    }
+    const mentionedAlts = candidateDishes.filter(mentionsDish);
+    const chosenAlts =
+      mentionedAlts.length > 0 ? mentionedAlts : candidateDishes;
+    return chosenAlts.slice(0, 3).map((d) => ({ ...d, isAlternative: true }));
   }
-  return menuDishes.slice(0, 3);
+
+  // If the user asked for snacks, show ONLY snack-classified dishes (never thali/biryani/rice/curry),
+  // or clearly labelled "Alternatives" if no safe snack exists.
+  if (userPrompt && SNACK_PROMPT_RE.test(userPrompt)) {
+    const snackMatches = candidateDishes.filter(isSnackDishCard);
+    if (snackMatches.length > 0) {
+      const mentionedSnacks = snackMatches.filter(mentionsDish);
+      return (mentionedSnacks.length > 0 ? mentionedSnacks : snackMatches).slice(0, 3);
+    }
+    if (!/\balternatives?\b/i.test(lowerReply)) {
+      return [];
+    }
+    const mentionedAlts = candidateDishes.filter(mentionsDish);
+    const chosenAlts =
+      mentionedAlts.length > 0 ? mentionedAlts : candidateDishes;
+    return chosenAlts.slice(0, 3).map((d) => ({ ...d, isAlternative: true }));
+  }
+
+  // General request (e.g. Jain lunch, spicy under ₹300): build cards from tool results (by dish_id)
+  // even when reply text abbreviates or paraphrases dish names.
+  const mentioned = candidateDishes.filter(mentionsDish);
+  if (mentioned.length > 0) {
+    return mentioned.slice(0, 3);
+  }
+  if (
+    /\b(?:no safe|couldn't find|not available|none matched)\b/i.test(lowerReply) &&
+    !/\balternatives?\b/i.test(lowerReply)
+  ) {
+    return [];
+  }
+  return candidateDishes.slice(0, 3);
+}
+
+export function looksLikeModelDishList(content: string): boolean {
+  const raw = (content || "").trim();
+  if (!raw) return false;
+  const low = raw.toLowerCase();
+  if (/^\s*1\.\s+.+\n\s*2\.\s+/m.test(raw)) return true;
+  let signals = 0;
+  if (/₹\s*\d|\b(?:rs\.?|inr)\s*\d/i.test(low)) signals += 1;
+  if (/\bspice\s*\d|\b\d+(?:\.\d+)?\s*\/\s*5\b/i.test(low)) signals += 1;
+  if (/~\s*\d+\s*min|\b\d+\s*(?:min|mins|minutes?)\s*(?:eta|delivery)?\b/i.test(low)) {
+    signals += 1;
+  }
+  if (/^\s*(?:\d+[.)]|[-*•])\s+\S+/m.test(raw)) signals += 1;
+  return signals >= 2;
+}
+
+export interface SuggestionMessageLayout {
+  hideBodyText: boolean;
+  heading: string | null;
+  followUp: string | null;
+}
+
+function stripSimpleMarkdown(text: string): string {
+  return text
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^\s*#+\s*/, "")
+    .trim();
+}
+
+/**
+ * When draggable dish suggestion cards are displayed (non-preview turns), suppress the
+ * duplicated plain numbered list and show one short heading, the cards, and the closing question.
+ */
+export function splitSuggestionMessageLayout(
+  content: string,
+  cards: SuggestedDishCard[],
+  isCartPreviewTurn: boolean
+): SuggestionMessageLayout {
+  if (cards.length === 0 || isCartPreviewTurn || !content.trim()) {
+    return { hideBodyText: false, heading: null, followUp: null };
+  }
+
+  const lines = content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  const isListLine = (line: string) =>
+    /^(?:\d+[.)]|[-*•])\s+/.test(line) || /^\|.*\|$/.test(line);
+
+  const firstListIdx = lines.findIndex(isListLine);
+  let lastListIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (isListLine(lines[i])) {
+      lastListIdx = i;
+      break;
+    }
+  }
+
+  const defaultHeading = cards.every((c) => c.isAlternative)
+    ? "Alternatives"
+    : "Here are safe options matching your request";
+
+  let heading = defaultHeading;
+  let followUp = "Which one would you like?";
+
+  if (firstListIdx >= 0) {
+    const before = lines
+      .slice(0, firstListIdx)
+      .map(stripSimpleMarkdown)
+      .filter((l) => l.length > 0);
+    if (before.length > 0) {
+      heading = before.join(" ").replace(/:+\s*$/, "");
+    }
+
+    const after = lines
+      .slice(lastListIdx + 1)
+      .map(stripSimpleMarkdown)
+      .filter((l) => l.length > 0);
+    if (after.length > 0) {
+      followUp = after.join(" ");
+    }
+  } else {
+    const nonQuestion = lines.filter((l) => !l.endsWith("?"));
+    const questions = lines.filter((l) => l.endsWith("?"));
+    if (nonQuestion.length > 0) {
+      heading = stripSimpleMarkdown(nonQuestion[0]).replace(/:+\s*$/, "");
+    }
+    if (questions.length > 0) {
+      followUp = stripSimpleMarkdown(questions[questions.length - 1]);
+    }
+  }
+
+  return {
+    hideBodyText: true,
+    heading,
+    followUp,
+  };
 }

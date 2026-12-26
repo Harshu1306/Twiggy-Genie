@@ -5,18 +5,30 @@ from dataclasses import dataclass
 
 from app.schemas.auth import DietType
 from app.services.guardrails import canonicalize_allergens, tighten_diet
+from app.services.meals import detect_requested_meal_category, extract_requested_dish_keyword
 
-# Phrases that indicate an unambiguous affirmative confirmation from the user.
+# Phrases that indicate an unambiguous affirmative confirmation from the user (English + Hinglish).
 _AFFIRMATIVE_PATTERNS = (
     r"^yes\b",
     r"^yeah\b",
     r"^yep\b",
     r"^yup\b",
     r"^haan\b",
+    r"^haan\s*ji\b",
     r"^haanji\b",
+    r"^han\b",
+    r"^han\s*ji\b",
+    r"^hanji\b",
     r"^ha\b",
-    r"^ok\s*,?\s*(yes|confirm|place|go ahead|order|do it)\b",
-    r"^okay\s*,?\s*(yes|confirm|place|go ahead|order|do it)\b",
+    r"^theek\s+hai\b",
+    r"^thik\s+hai\b",
+    r"^bilkul\b",
+    r"^pakka\b",
+    r"^kar\s*do\b",
+    r"^order\s+kar\s*do\b",
+    r"^bhej\s*do\b",
+    r"^ok\s*,?\s*(yes|confirm|place|go ahead|order|do it|kar\s*do)\b",
+    r"^okay\s*,?\s*(yes|confirm|place|go ahead|order|do it|kar\s*do)\b",
     r"^sure\s*,?\s*(yes|confirm|place|go ahead|order|do it)?$",
     r"^confirm\b",
     r"^confirmed\b",
@@ -26,12 +38,43 @@ _AFFIRMATIVE_PATTERNS = (
     r"^proceed\b",
 )
 
+# Phrases that indicate an explicit rejection / cancellation of a pending preview (English + Hinglish).
+_REJECTION_PATTERNS = (
+    r"^no\b",
+    r"^nope\b",
+    r"^nah\b",
+    r"^nahi\b",
+    r"^nahin\b",
+    r"^na\b",
+    r"^mat\s+karo\b",
+    r"^order\s+mat\s+karo\b",
+    r"^rehne\s*do\b",
+    r"^chhodo\b",
+    r"^chodo\b",
+    r"^cancel\b",
+    r"^don'?t\s+(?:order|place|confirm)\b",
+)
+
 # Any negation, question mark, or cart-modification intent disqualifies confirmation.
 _DISQUALIFIER_WORDS = (
     "no",
     "not",
     "don't",
     "dont",
+    "nahi",
+    "nahin",
+    "na",
+    "mat",
+    "ruko",
+    "rehne do",
+    "rehnedo",
+    "chhodo",
+    "chodo",
+    "badal",
+    "lekin",
+    "par",
+    "magar",
+    "bina",
     "cancel",
     "wait",
     "stop",
@@ -43,6 +86,9 @@ _DISQUALIFIER_WORDS = (
     "make it",
     "less",
     "more",
+    "kam",
+    "zyada",
+    "jada",
     "different",
     "other",
     "actually",
@@ -54,7 +100,9 @@ _DISQUALIFIER_WORDS = (
 _ALLERGEN_TRIGGERS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
-            r"\b(?:no|without|avoid|allergic to|allergy to|free of)\s+(?:any\s+)?peanuts?\b|"
+            r"\b(?:no|without|avoid|allergic to|allergy to|free of|bina)\s+(?:any\s+)?"
+            r"(?:peanuts?|moongfali|mungfali|singdana)\b|"
+            r"\b(?:peanuts?|moongfali|mungfali|singdana)\s+(?:nahi|nahin|mat|ke\s+bina)\b|"
             r"\bpeanut[- ]free\b",
             re.IGNORECASE,
         ),
@@ -62,23 +110,31 @@ _ALLERGEN_TRIGGERS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\b(?:no|without|avoid|allergic to|allergy to|free of)\s+(?:any\s+)?"
-            r"(?:tree[- ]?nuts?|nuts|almonds?|cashews?)\b|\bnut[- ]free\b",
+            r"\b(?:no|without|avoid|allergic to|allergy to|free of|bina)\s+(?:any\s+)?"
+            r"(?:tree[- ]?nuts?|nuts|almonds?|cashews?|kaju|badam|dry\s+fruits?)\b|"
+            r"\b(?:tree[- ]?nuts?|nuts|almonds?|cashews?|kaju|badam|dry\s+fruits?)\s+"
+            r"(?:nahi|nahin|mat|ke\s+bina)\b|"
+            r"\bnut[- ]free\b",
             re.IGNORECASE,
         ),
         "tree_nut",
     ),
     (
         re.compile(
-            r"\b(?:no|without|avoid|allergic to|allergy to|free of)\s+(?:any\s+)?"
-            r"(?:dairy|milk|lactose)\b|\bdairy[- ]free\b|\blactose[- ]free\b",
+            r"\b(?:no|without|avoid|allergic to|allergy to|free of|bina)\s+(?:any\s+)?"
+            r"(?:dairy|milk|lactose|doodh|dudh|ghee|butter|cheese|dahi)\b|"
+            r"\b(?:dairy|milk|lactose|doodh|dudh|ghee|butter|cheese|dahi)\s+"
+            r"(?:nahi|nahin|mat|ke\s+bina)\b|"
+            r"\bdairy[- ]free\b|\blactose[- ]free\b",
             re.IGNORECASE,
         ),
         "dairy",
     ),
     (
         re.compile(
-            r"\b(?:no|without|avoid|allergic to|allergy to|free of)\s+(?:any\s+)?eggs?\b|"
+            r"\b(?:no|without|avoid|allergic to|allergy to|free of|bina)\s+(?:any\s+)?"
+            r"(?:eggs?|anda|ande)\b|"
+            r"\b(?:eggs?|anda|ande)\s+(?:nahi|nahin|mat|ke\s+bina)\b|"
             r"\begg[- ]free\b|\beggless\b",
             re.IGNORECASE,
         ),
@@ -86,24 +142,30 @@ _ALLERGEN_TRIGGERS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\b(?:no|without|avoid|allergic to|allergy to|free of)\s+(?:any\s+)?"
-            r"(?:gluten|wheat)\b|\bgluten[- ]free\b",
+            r"\b(?:no|without|avoid|allergic to|allergy to|free of|bina)\s+(?:any\s+)?"
+            r"(?:gluten|wheat|maida|gehu)\b|"
+            r"\b(?:gluten|wheat|maida|gehu)\s+(?:nahi|nahin|mat|ke\s+bina)\b|"
+            r"\bgluten[- ]free\b",
             re.IGNORECASE,
         ),
         "gluten",
     ),
     (
         re.compile(
-            r"\b(?:no|without|avoid|allergic to|allergy to|free of)\s+(?:any\s+)?"
-            r"(?:shellfish|prawns?|shrimps?|crabs?)\b|\bshellfish[- ]free\b",
+            r"\b(?:no|without|avoid|allergic to|allergy to|free of|bina)\s+(?:any\s+)?"
+            r"(?:shellfish|prawns?|shrimps?|crabs?|jhinga)\b|"
+            r"\b(?:shellfish|prawns?|shrimps?|crabs?|jhinga)\s+(?:nahi|nahin|mat|ke\s+bina)\b|"
+            r"\bshellfish[- ]free\b",
             re.IGNORECASE,
         ),
         "shellfish",
     ),
     (
         re.compile(
-            r"\b(?:no|without|avoid|allergic to|allergy to|free of)\s+(?:any\s+)?"
-            r"(?:soy|soya|soybeans?)\b|\bsoy[- ]free\b",
+            r"\b(?:no|without|avoid|allergic to|allergy to|free of|bina)\s+(?:any\s+)?"
+            r"(?:soy|soya|soybeans?)\b|"
+            r"\b(?:soy|soya|soybeans?)\s+(?:nahi|nahin|mat|ke\s+bina)\b|"
+            r"\bsoy[- ]free\b",
             re.IGNORECASE,
         ),
         "soy",
@@ -112,7 +174,25 @@ _ALLERGEN_TRIGGERS: list[tuple[re.Pattern[str], str]] = [
 
 _BUDGET_PATTERN = re.compile(
     r"(?:\b(?:under|below|within|max(?:imum)?|up to|upto|budget(?:\s+of)?)\s*"
-    r"(?:rs\.?|inr|₹)?\s*(\d{2,5}))\b(?!\s*(?:min|mins|minutes|km|hrs|hours))",
+    r"(?:rs\.?|inr|₹)?\s*(\d{2,5}))\b(?!\s*(?:min|mins|minutes|km|hrs|hours))"
+    r"|(?:(?:rs\.?|inr|₹)\s*)?\b(\d{2,5})\s*(?:rs\.?|rupaye|rupees|inr)?\s*"
+    r"(?:ke\s+andar|tak|se\s+kam|mein|me)\b",
+    re.IGNORECASE,
+)
+
+_ETA_PATTERN = re.compile(
+    r"(?:\b(?:in|within|under)\s+(\d{1,2})\s*(?:min|mins|minutes?)\b)"
+    r"|(?:\b(\d{1,2})\s*(?:min|mins|minutes?)\s*(?:ke\s+andar|mein|me|tak)\b)",
+    re.IGNORECASE,
+)
+
+_MILD_SPICE_RE = re.compile(
+    r"\b(?:less\s+spicy|not\s+spicy|mild|kam\s+teekha|kam\s+tikha|"
+    r"teekha\s+nahi|tikha\s+nahi|halka|bina\s+mirchi)\b",
+    re.IGNORECASE,
+)
+_HIGH_SPICE_RE = re.compile(
+    r"\b(?:spicy|teekha|tikha|chatpata|masaledar|mirchi\s+wala)\b",
     re.IGNORECASE,
 )
 
@@ -122,18 +202,23 @@ class ExtractedRestrictions:
     diet_override: DietType | None = None
     extra_allergens: list[str] = ()  # type: ignore[assignment]
     max_budget: int | None = None
+    spice_min: int | None = None
+    spice_max: int | None = None
+    max_eta_minutes: int | None = None
 
 
 def extract_chat_restrictions(text: str) -> ExtractedRestrictions:
-    """Deterministically extract diet, allergen, and budget restrictions stated in chat."""
+    """Deterministically extract diet, allergen, budget, spice, and ETA limits (English + Hinglish)."""
     lower = text.lower()
     diet: DietType | None = None
 
-    if re.search(r"\bjain\b", lower):
+    if re.search(r"\bjain\b|\bbina\s+pyaz\s+(?:lehsun|lahsun)\b|\bno\s+onion\s+garlic\b", lower):
         diet = tighten_diet(diet, "jain")
     elif re.search(
-        r"\b(?:i(?:'m| am)\s+veg(?:etarian)?|veg(?:etarian)?\s+(?:only|today|dinner|lunch|food|meal)|"
-        r"pure\s+veg|strictly\s+veg)\b",
+        r"\b(?:i(?:'m| am)\s+veg(?:etarian)?|"
+        r"veg(?:etarian)?\s+(?:only|today|dinner|lunch|food|meal|khana|hi|chahiye)|"
+        r"pure\s+veg|strictly\s+veg|shakahari|sirf\s+veg|main\s+veg\s+(?:hoon|hu)|aaj\s+veg|"
+        r"non[- ]?veg\s+(?:nahi|nahin|mat))\b",
         lower,
     ):
         diet = tighten_diet(diet, "veg")
@@ -145,13 +230,34 @@ def extract_chat_restrictions(text: str) -> ExtractedRestrictions:
         if pattern.search(text):
             found_allergens.append(canonical)
 
-    budgets = [int(m.group(1)) for m in _BUDGET_PATTERN.finditer(text) if int(m.group(1)) >= 50]
+    budgets: list[int] = []
+    for m in _BUDGET_PATTERN.finditer(text):
+        raw_num = m.group(1) or m.group(2)
+        if raw_num and int(raw_num) >= 50:
+            budgets.append(int(raw_num))
     max_budget = min(budgets) if budgets else None
+
+    etas: list[int] = []
+    for m in _ETA_PATTERN.finditer(text):
+        raw_eta = m.group(1) or m.group(2)
+        if raw_eta and 5 <= int(raw_eta) <= 90:
+            etas.append(int(raw_eta))
+    max_eta_minutes = min(etas) if etas else None
+
+    spice_min: int | None = None
+    spice_max: int | None = None
+    if _MILD_SPICE_RE.search(text):
+        spice_max = 2
+    elif _HIGH_SPICE_RE.search(text):
+        spice_min = 3
 
     return ExtractedRestrictions(
         diet_override=diet,
         extra_allergens=canonicalize_allergens(found_allergens),
         max_budget=max_budget,
+        spice_min=spice_min,
+        spice_max=spice_max,
+        max_eta_minutes=max_eta_minutes,
     )
 
 
@@ -169,20 +275,177 @@ def is_explicit_confirmation(text: str) -> bool:
     return any(re.search(pat, cleaned) for pat in _AFFIRMATIVE_PATTERNS)
 
 
+def is_explicit_rejection(text: str) -> bool:
+    """Code-level check: returns True if user explicitly declines ('no', 'nahi', 'mat karo', etc.)."""
+    cleaned = text.strip().lower()
+    if not cleaned or "?" in cleaned or len(cleaned) > 120:
+        return False
+    return any(re.search(pat, cleaned) for pat in _REJECTION_PATTERNS)
+
+
 def is_budget_override_confirmation(text: str) -> bool:
     """Returns True if user explicitly agrees to exceed their profile default budget."""
+    if is_explicit_rejection(text):
+        return False
     if is_explicit_confirmation(text):
         return True
     cleaned = text.strip().lower()
     if "?" in cleaned:
         return False
-    for bad in ("no", "don't", "dont", "cancel", "stop", "keep under"):
+    for bad in (
+        "no",
+        "don't",
+        "dont",
+        "nahi",
+        "nahin",
+        "mat",
+        "rehne do",
+        "cancel",
+        "stop",
+        "keep under",
+    ):
         if re.search(rf"\b{re.escape(bad)}\b", cleaned):
             return False
     return bool(
         re.search(
             r"\b(?:override|exceed|go over|ignore budget|that(?:'s| is) fine|fine by me|"
-            r"ok(?:ay)?\s+with\s+that|approve)\b",
+            r"ok(?:ay)?\s+with\s+that|approve|chalega|theek\s+hai|thik\s+hai)\b",
             cleaned,
         )
     )
+
+
+_OPTION_SELECTION_PATTERNS = (
+    r"^\s*#?\s*[1-9]\s*[.)]?\s*$",
+    r"\b(?:option|choice|number|no\.?|#)\s*[1-9]\b",
+    r"\b(?:the\s+)?(?:first|1st|second|2nd|third|3rd|fourth|4th)\s*(?:one|option|dish|choice)?\b",
+    r"\b(?:pick|choose|want|get|go\s+with|take|add|order|replace\s+with)\s+#?[1-9]\b",
+)
+
+_CART_REPLACE_NEGATIONS = (
+    "don't replace",
+    "dont replace",
+    "do not replace",
+    "don't clear",
+    "dont clear",
+    "do not clear",
+    "keep my cart",
+    "keep the cart",
+    "keep current cart",
+    "keep it",
+    "no replace",
+    "cart mat badlo",
+    "cart rehne do",
+    "nahi badalna",
+    "cancel",
+)
+
+_CART_REPLACE_PATTERNS = (
+    r"\breplace(?:\s+(?:the\s+|my\s+)?cart|\s+it|\s+them|\s+with)?\b",
+    r"\bclear\s+(?:the\s+|my\s+)?cart\b",
+    r"\bempty\s+(?:the\s+|my\s+)?cart\b",
+    r"\b(?:start\s+fresh|fresh\s+cart|new\s+cart|overwrite(?:\s+the\s+cart)?|"
+    r"discard(?:\s+(?:the\s+|my\s+)?cart)?)\b",
+    r"\bswitch\s+(?:restaurants?|cart|to)\b",
+    r"\bswap\s+(?:the\s+|my\s+)?cart\b",
+    r"\binstead\s+of\s+(?:the\s+|my\s+)?cart\b",
+    r"\b(?:cart\s+badal\s*do|cart\s+hata\s*do|naya\s+cart)\b",
+)
+
+
+_ORDINAL_TO_INDEX: dict[str, int] = {
+    "first": 1,
+    "1st": 1,
+    "pehla": 1,
+    "pehle": 1,
+    "second": 2,
+    "2nd": 2,
+    "dusra": 2,
+    "doosra": 2,
+    "third": 3,
+    "3rd": 3,
+    "teesra": 3,
+    "tisra": 3,
+    "fourth": 4,
+    "4th": 4,
+    "fifth": 5,
+    "5th": 5,
+}
+
+
+def parse_option_index(text: str) -> int | None:
+    """Return 1-based option index if user picked a numbered/ordinal suggestion, else None."""
+    cleaned = text.strip().lower()
+    if not cleaned or "?" in cleaned:
+        return None
+    for pat in (
+        r"^\s*#?\s*([1-9])\s*[.)]?\s*$",
+        r"\b(?:option|choice|number|no\.?|#)\s*([1-9])\b",
+        r"\b([1-9])\s*(?:number|wala|waala)\b",
+        r"\b(?:pick|choose|want|get|go\s+with|take|add|order|mangwa\s*do|le\s*lo|"
+        r"replace(?:\s+(?:the\s+|my\s+)?cart)?\s+with)\s+#?([1-9])\b",
+        r"^\s*#?([1-9])\s*[,;:\-]\s*(?:replace|add|please)\b",
+    ):
+        m = re.search(pat, cleaned)
+        if m:
+            return int(m.group(1))
+    m_ord = re.search(
+        r"\b(?:the\s+)?(first|1st|pehla|pehle|second|2nd|dusra|doosra|third|3rd|teesra|tisra|"
+        r"fourth|4th|fifth|5th)(?:\s*(?:one|option|dish|choice|wala|waala))?\b",
+        cleaned,
+    )
+    if m_ord:
+        return _ORDINAL_TO_INDEX.get(m_ord.group(1))
+    return None
+
+
+def is_option_selection(text: str) -> bool:
+    """Return True if the user picked a numbered/ordinal suggestion (e.g. '1', 'the second one')."""
+    if parse_option_index(text) is not None:
+        return True
+    cleaned = text.strip().lower()
+    if not cleaned or "?" in cleaned:
+        return False
+    return any(re.search(pat, cleaned) for pat in _OPTION_SELECTION_PATTERNS)
+
+
+def is_cart_replace_confirmation(text: str) -> bool:
+    """Returns True ONLY when the user explicitly chooses to replace/clear their existing cart.
+
+    A bare 'yes' returns False so an ambiguous 'yes' never silently wipes the cart.
+    """
+    cleaned = text.strip().lower()
+    if not cleaned or "?" in cleaned:
+        return False
+    for bad in _CART_REPLACE_NEGATIONS:
+        if re.search(rf"\b{re.escape(bad)}\b", cleaned):
+            return False
+    return any(re.search(pat, cleaned) for pat in _CART_REPLACE_PATTERNS)
+
+
+_FOLLOWUP_SUGGEST_PATTERNS = (
+    r"^(?:yes,?\s*)?(?:please\s+)?suggest\s+(?:it|them|one|some|options?|dishes?|me\s+some)"
+    r"(?:\s+(?:from\s+(?:it|there|them)|options?|dishes?|please))?[.!?]*$",
+    r"^(?:yes,?\s*)?(?:please\s+)?show\s+(?:it|them|me|the\s+menu|menu|dishes?|options?)"
+    r"(?:\s+(?:please))?[.!?]*$",
+    r"^(?:yes,?\s*)?(?:see|check|open|get)\s+(?:the\s+)?menu(?:\s+please)?[.!?]*$",
+    r"^what\s+(?:do\s+they|does\s+it)\s+have\b",
+    r"^what(?:'s|s|\s+is)\s+on\s+(?:the\s+)?menu\b",
+    r"^(?:go\s+ahead\s+and\s+)?suggest(?:\s+from\s+(?:it|there|them))?[.!?]*$",
+)
+
+
+def is_followup_suggest_request(text: str) -> bool:
+    """Return True when the user asks to see dishes from a previous search (e.g. 'suggest it').
+
+    Returns False whenever the user states a new meal category (e.g. 'snacks', 'lunch'),
+    names a dish, or adds new search filters so a fresh search replaces the earlier intent.
+    """
+    cleaned = text.strip().lower()
+    if not cleaned or len(cleaned) > 80:
+        return False
+    if detect_requested_meal_category(cleaned) is not None:
+        return False
+    if extract_requested_dish_keyword(cleaned) is not None:
+        return False
+    return any(re.search(pat, cleaned) for pat in _FOLLOWUP_SUGGEST_PATTERNS)

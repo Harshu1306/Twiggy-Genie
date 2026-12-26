@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -18,7 +19,19 @@ from app.mcp_server.server import create_mcp_server
 from app.services.errors import ServiceError
 
 
+def _configure_logging() -> None:
+    logger = logging.getLogger("twiggy")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+        )
+        logger.addHandler(handler)
+
+
 def create_app() -> FastAPI:
+    _configure_logging()
     settings = get_settings()
     mcp_server, authed_mcp_asgi = create_mcp_server()
 

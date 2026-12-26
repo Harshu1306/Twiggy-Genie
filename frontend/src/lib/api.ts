@@ -4,8 +4,11 @@ import type {
   ChatMessage,
   ChatSession,
   DietType,
+  OrderPreviewResponse,
   OrderSummary,
+  PlaceOrderResponse,
   ProfileUpdateResponse,
+  ServerSuggestedDish,
   ToolTraceItem,
   UserProfile,
 } from "./types";
@@ -34,12 +37,19 @@ export function clearStoredToken(): void {
 export class ApiError extends Error {
   status: number;
   errorCode: string | null;
+  extra: Record<string, unknown>;
 
-  constructor(message: string, status: number, errorCode: string | null = null) {
+  constructor(
+    message: string,
+    status: number,
+    errorCode: string | null = null,
+    extra: Record<string, unknown> = {}
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.errorCode = errorCode;
+    this.extra = extra;
   }
 }
 
@@ -98,7 +108,9 @@ async function apiFetch<T>(
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const { message, errorCode } = extractApiErrorMessage(data, res.status);
-    throw new ApiError(message, res.status, errorCode);
+    const extra =
+      data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+    throw new ApiError(message, res.status, errorCode, extra);
   }
   return data as T;
 }
@@ -199,6 +211,23 @@ export async function getCart(): Promise<{ ok: boolean; cart: CartSummary }> {
   return apiFetch("/api/cart");
 }
 
+export async function addToCart(payload: {
+  dish_id: string;
+  quantity?: number;
+  mode?: "add" | "set" | "remove";
+  replace_cart?: boolean;
+}): Promise<{ ok: boolean; cart: CartSummary }> {
+  return apiFetch("/api/cart/items", {
+    method: "POST",
+    body: JSON.stringify({
+      dish_id: payload.dish_id,
+      quantity: payload.quantity ?? 1,
+      mode: payload.mode ?? "add",
+      replace_cart: payload.replace_cart ?? false,
+    }),
+  });
+}
+
 export async function updateCartItemQty(
   dishId: string,
   quantity: number
@@ -211,6 +240,54 @@ export async function updateCartItemQty(
 
 export async function clearCart(): Promise<{ ok: boolean; cart: CartSummary }> {
   return apiFetch("/api/cart", { method: "DELETE" });
+}
+
+export async function previewOrder(payload?: {
+  override_profile_budget?: boolean;
+}): Promise<OrderPreviewResponse> {
+  return apiFetch("/api/orders/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      override_profile_budget: payload?.override_profile_budget ?? false,
+    }),
+  });
+}
+
+export async function placeOrder(payload: {
+  confirmation_id: string;
+  override_profile_budget?: boolean;
+}): Promise<PlaceOrderResponse> {
+  const token = getStoredToken();
+  const res = await fetch(`${API_BASE_URL}/api/orders`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({
+      confirmation_id: payload.confirmation_id,
+      override_profile_budget: payload.override_profile_budget ?? false,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  // High-value (> ₹2,000) step-1 returns HTTP 409 with second_confirmation_id
+  if (
+    res.status === 409 &&
+    data &&
+    typeof data === "object" &&
+    (data as Record<string, unknown>).error_code ===
+      "HIGH_VALUE_SECOND_CONFIRMATION_REQUIRED" &&
+    typeof (data as Record<string, unknown>).second_confirmation_id === "string"
+  ) {
+    return data as PlaceOrderResponse;
+  }
+  if (!res.ok) {
+    const { message, errorCode } = extractApiErrorMessage(data, res.status);
+    const extra =
+      data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+    throw new ApiError(message, res.status, errorCode, extra);
+  }
+  return data as PlaceOrderResponse;
 }
 
 export async function listOrders(): Promise<OrderSummary[]> {
@@ -247,6 +324,7 @@ export interface StreamCallbacks {
     placed_order_ids: string[];
     notice: string | null;
   }) => void;
+  onStatus?: (message: string) => void;
   onToolCall: (tc: { name: string; arguments: Record<string, unknown> }) => void;
   onToolResult: (tr: ToolTraceItem) => void;
   onCartUpdate: (cart: CartSummary) => void;
@@ -256,6 +334,7 @@ export interface StreamCallbacks {
     message_id: string;
     content: string;
     tool_calls: ToolTraceItem[];
+    suggested_dishes?: ServerSuggestedDish[];
     pending_confirmation_step: number;
     pending_budget_override_needed: boolean;
     metrics: ChatMessage["metrics"];
@@ -263,12 +342,36 @@ export interface StreamCallbacks {
   onError: (msg: string, retryable?: boolean) => void;
 }
 
+function sanitizeClientErrorMessage(status: number, rawText: string): string {
+  if (status === 429 || status >= 500) {
+    return "The AI service is busy. Please try again shortly.";
+  }
+  const trimmed = (rawText || "").trim();
+  if (
+    !trimmed ||
+    trimmed.length > 220 ||
+    /https?:\/\//i.test(trimmed) ||
+    trimmed.startsWith("<") ||
+    trimmed.startsWith("{")
+  ) {
+    return "The AI service is temporarily unavailable. Please try again shortly.";
+  }
+  return trimmed;
+}
+
+const CHAT_STREAM_TIMEOUT_MS = 45_000;
+
 async function consumeChatSSE(
   url: string,
   body: Record<string, unknown>,
   callbacks: StreamCallbacks
 ): Promise<void> {
   const token = getStoredToken();
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(
+    () => controller.abort(),
+    CHAT_STREAM_TIMEOUT_MS
+  );
   let res: Response;
   try {
     res = await fetch(url, {
@@ -278,22 +381,20 @@ async function consumeChatSSE(
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(body),
+      signal: controller.signal,
     });
   } catch {
-    callbacks.onError("The AI service is busy. Please try again shortly", true);
+    globalThis.clearTimeout(timeoutId);
+    callbacks.onError("The AI service is busy. Please try again shortly.", true);
     return;
   }
 
   if (!res.ok || !res.body) {
+    globalThis.clearTimeout(timeoutId);
     const errText = await res
       .text()
-      .catch(() => "The AI service is busy. Please try again shortly");
-    callbacks.onError(
-      res.status === 429 || res.status >= 500
-        ? "The AI service is busy. Please try again shortly"
-        : errText,
-      true
-    );
+      .catch(() => "The AI service is busy. Please try again shortly.");
+    callbacks.onError(sanitizeClientErrorMessage(res.status, errText), true);
     return;
   }
 
@@ -323,6 +424,8 @@ async function consumeChatSSE(
               callbacks.onUserMessage?.(parsed);
             else if (currentEvent === "edit_notice")
               callbacks.onEditNotice?.(parsed);
+            else if (currentEvent === "status" && parsed.message)
+              callbacks.onStatus?.(String(parsed.message));
             else if (currentEvent === "tool_call") callbacks.onToolCall(parsed);
             else if (currentEvent === "tool_result")
               callbacks.onToolResult(parsed);
@@ -337,11 +440,13 @@ async function consumeChatSSE(
               callbacks.onDone(parsed);
             } else if (currentEvent === "error") {
               receivedTerminal = true;
-              callbacks.onError(
-                parsed.message ||
-                  "The AI service is busy. Please try again shortly",
-                parsed.retryable !== false
-              );
+              const rawMsg =
+                typeof parsed.message === "string" ? parsed.message : "";
+              const safeMsg =
+                rawMsg && !/https?:\/\//i.test(rawMsg)
+                  ? rawMsg
+                  : "The AI service is busy. Please try again shortly.";
+              callbacks.onError(safeMsg, parsed.retryable !== false);
             }
           } catch {
             // Ignore malformed partial JSON lines
@@ -351,17 +456,19 @@ async function consumeChatSSE(
     }
     if (!receivedTerminal) {
       callbacks.onError(
-        "The AI service is busy. Please try again shortly",
+        "The AI service is busy. Please try again shortly.",
         true
       );
     }
   } catch {
     if (!receivedTerminal) {
       callbacks.onError(
-        "The AI service is busy. Please try again shortly",
+        "The AI service is busy. Please try again shortly.",
         true
       );
     }
+  } finally {
+    globalThis.clearTimeout(timeoutId);
   }
 }
 

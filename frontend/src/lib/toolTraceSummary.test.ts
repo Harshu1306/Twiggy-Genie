@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { formatToolTraceSummary } from "./toolTraceSummary.ts";
+import {
+  formatToolDuration,
+  formatToolStatus,
+  formatToolTraceSummary,
+} from "./toolTraceSummary.ts";
 
 test("formats readable one-line summaries for menu, cart, preview, and order steps", () => {
   assert.equal(
@@ -127,7 +131,24 @@ test("formats clear human-readable failure summaries for blocked tool calls", ()
   );
 });
 
-test("ToolTrace keeps raw JSON behind a View details toggle", () => {
+test("ToolTrace shows readable summary, status, duration, and keeps raw JSON behind View details", () => {
+  assert.equal(formatToolDuration(42.4), "42 ms");
+  assert.equal(formatToolDuration(1250), "1.3 s");
+  assert.equal(formatToolDuration(undefined), null);
+
+  assert.deepEqual(
+    formatToolStatus({ name: "get_menu", arguments: {}, pending: true }),
+    { label: "Running", tone: "pending" }
+  );
+  assert.deepEqual(
+    formatToolStatus({ name: "get_menu", arguments: {}, ok: true }),
+    { label: "OK", tone: "ok" }
+  );
+  assert.deepEqual(
+    formatToolStatus({ name: "add_to_cart", arguments: {}, ok: false }),
+    { label: "Blocked", tone: "blocked" }
+  );
+
   const src = fs.readFileSync(
     path.resolve("src/components/ToolTrace.tsx"),
     "utf8"
@@ -135,4 +156,6 @@ test("ToolTrace keeps raw JSON behind a View details toggle", () => {
   assert.ok(src.includes("View details"));
   assert.ok(src.includes("Hide details"));
   assert.ok(src.includes("formatToolTraceSummary"));
+  assert.ok(src.includes("formatToolStatus"));
+  assert.ok(src.includes("formatToolDuration"));
 });

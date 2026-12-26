@@ -35,19 +35,25 @@ test("HomePage rewinds later messages on edit, clears pending confirmation, and 
   assert.ok(src.includes("Already-placed orders cannot be undone by editing"));
 });
 
-test("ChatPanel renders busy Retry button, api sends is_retry, and HomePage re-enables input/Edit on error without retrying placed orders", () => {
+test("ChatPanel renders busy Retry button, hides empty pending bubble, shows live waiting status, api strips raw URLs with timeout, and HomePage re-enables input/Edit", () => {
   const panelSrc = fs.readFileSync(path.resolve("src/components/ChatPanel.tsx"), "utf8");
   assert.ok(panelSrc.includes("onRetryMessage"));
   assert.ok(panelSrc.includes("RotateCcw"));
   assert.ok(panelSrc.includes("Retry"));
+  assert.ok(panelSrc.includes("isEmptyPendingAssistant"));
+  assert.ok(panelSrc.includes("statusMessage ||"));
 
   const apiSrc = fs.readFileSync(path.resolve("src/lib/api.ts"), "utf8");
   assert.ok(apiSrc.includes("The AI service is busy. Please try again shortly"));
   assert.ok(apiSrc.includes("is_retry: isRetry"));
   assert.ok(apiSrc.includes("receivedTerminal"));
+  assert.ok(apiSrc.includes("AbortController"));
+  assert.ok(apiSrc.includes("sanitizeClientErrorMessage"));
+  assert.ok(apiSrc.includes('currentEvent === "status"'));
 
   const pageSrc = fs.readFileSync(path.resolve("src/app/page.tsx"), "utf8");
   assert.ok(pageSrc.includes("handleRetryMessage"));
   assert.ok(pageSrc.includes("retryable: retryable && !m.order"));
+  assert.ok(pageSrc.includes("setStatusMessage"));
   assert.ok(pageSrc.includes("finally {\n      setStreaming(false);") || pageSrc.includes("finally {\r\n      setStreaming(false);"));
 });

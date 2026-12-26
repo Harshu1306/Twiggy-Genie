@@ -208,3 +208,26 @@ export function formatToolTraceSummary(item: ToolTraceItem): string {
       return `Completed ${item.name}`;
   }
 }
+
+export function formatToolDuration(ms?: number | null): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+    return null;
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)} ms`;
+  }
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
+export function formatToolStatus(item: ToolTraceItem): {
+  label: string;
+  tone: "pending" | "ok" | "blocked";
+} {
+  if (item.pending) {
+    return { label: "Running", tone: "pending" };
+  }
+  if (item.ok === false) {
+    return { label: "Blocked", tone: "blocked" };
+  }
+  return { label: "OK", tone: "ok" };
+}

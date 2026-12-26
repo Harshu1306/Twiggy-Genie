@@ -59,3 +59,23 @@ test("PreferencesPanel appears above Live Cart with required safety labels", () 
   assert.ok(pageSrc.includes("!profile.preferences_configured"));
   assert.ok(pageSrc.includes("setProfile(updated)"));
 });
+
+test("PreferencesPanel places Price preference between Diet and Allergies using existing default_budget", () => {
+  const panelSrc = fs.readFileSync(
+    path.resolve("src/components/PreferencesPanel.tsx"),
+    "utf8"
+  );
+  const dietIdx = panelSrc.indexOf("{/* Diet */}");
+  const priceIdx = panelSrc.indexOf("Price preference");
+  const allergiesIdx = panelSrc.indexOf("{/* Allergies */}");
+  assert.ok(
+    dietIdx > 0 && priceIdx > dietIdx && allergiesIdx > priceIdx,
+    "Price preference must appear between Diet and Allergies"
+  );
+  assert.ok(panelSrc.includes("Maximum budget per order (₹)"));
+  assert.ok(panelSrc.includes("[200, 300, 500, 1000]"));
+  assert.ok(panelSrc.includes("validateOptionalWholeBudget"));
+  assert.ok(panelSrc.includes("default_budget: budgetCheck.value ?? undefined"));
+  assert.ok(panelSrc.includes("clear_default_budget: budgetCheck.value === null"));
+  assert.ok(panelSrc.includes("Leave empty for no limit"));
+});
