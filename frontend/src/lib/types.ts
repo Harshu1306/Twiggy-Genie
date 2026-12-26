@@ -29,9 +29,19 @@ export interface UserProfile {
   lng: number;
   diet: DietType;
   allergens: string[];
+  disliked_foods: string[];
   default_budget: number | null;
+  preferences_configured: boolean;
   profile_version: number;
   created_at: string;
+}
+
+export interface ProfileUpdateResponse extends UserProfile {
+  unmatched_allergens: string[];
+  warnings: string[];
+  removed_cart_items: string[];
+  location_fallback_used: boolean;
+  cart: CartSummary | null;
 }
 
 export interface ApiTokenInfo {

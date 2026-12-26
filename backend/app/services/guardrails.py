@@ -15,6 +15,11 @@ DIET_RANK: dict[str, int] = {
     "jain": 3,
 }
 
+# Canonical allergens actually tracked in data/dishes.json.
+DATASET_ALLERGENS: frozenset[str] = frozenset(
+    {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
+)
+
 ALLERGEN_ALIASES: dict[str, str] = {
     "peanut": "peanut",
     "peanuts": "peanut",
@@ -32,23 +37,39 @@ ALLERGEN_ALIASES: dict[str, str] = {
     "almonds": "tree_nut",
     "cashew": "tree_nut",
     "cashews": "tree_nut",
+    "walnut": "tree_nut",
+    "walnuts": "tree_nut",
+    "pistachio": "tree_nut",
+    "pistachios": "tree_nut",
+    "hazelnut": "tree_nut",
+    "hazelnuts": "tree_nut",
     "dairy": "dairy",
     "milk": "dairy",
     "lactose": "dairy",
+    "cheese": "dairy",
+    "butter": "dairy",
+    "cream": "dairy",
+    "ghee": "dairy",
+    "curd": "dairy",
+    "yogurt": "dairy",
     "egg": "egg",
     "eggs": "egg",
     "gluten": "gluten",
     "wheat": "gluten",
+    "maida": "gluten",
     "shellfish": "shellfish",
     "prawn": "shellfish",
     "prawns": "shellfish",
     "shrimp": "shellfish",
+    "shrimps": "shellfish",
     "crab": "shellfish",
+    "crabs": "shellfish",
     "lobster": "shellfish",
     "soy": "soy",
     "soya": "soy",
     "soybean": "soy",
     "soybeans": "soy",
+    "tofu": "soy",
 }
 
 
@@ -56,6 +77,9 @@ def canonicalize_allergen(raw: str) -> str:
     cleaned = raw.strip().lower().replace("-", "_")
     if cleaned in ALLERGEN_ALIASES:
         return ALLERGEN_ALIASES[cleaned]
+    spaced = cleaned.replace("_", " ")
+    if spaced in ALLERGEN_ALIASES:
+        return ALLERGEN_ALIASES[spaced]
     return cleaned.replace(" ", "_")
 
 
@@ -64,6 +88,56 @@ def canonicalize_allergens(allergens: Iterable[str] | None) -> list[str]:
         return []
     result = {canonicalize_allergen(a) for a in allergens if a and a.strip()}
     return sorted(result)
+
+
+def split_freeform_terms(raw_text: str | None) -> list[str]:
+    if not raw_text:
+        return []
+    parts = [p.strip() for p in raw_text.replace(";", ",").replace("\n", ",").split(",")]
+    return [p for p in parts if p]
+
+
+def resolve_allergen_inputs(
+    allergens: Iterable[str] | None = None,
+    allergen_text: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Map selected chips + typed allergy text into (matched_dataset_allergens, unmatched_terms)."""
+    matched: set[str] = set()
+    unmatched: list[str] = []
+    seen_unmatched: set[str] = set()
+
+    raw_items: list[str] = []
+    if allergens:
+        raw_items.extend(str(a) for a in allergens if a and str(a).strip())
+    raw_items.extend(split_freeform_terms(allergen_text))
+
+    for item in raw_items:
+        canonical = canonicalize_allergen(item)
+        if canonical in DATASET_ALLERGENS:
+            matched.add(canonical)
+        else:
+            cleaned = item.strip()
+            key = cleaned.lower()
+            if cleaned and key not in seen_unmatched:
+                seen_unmatched.add(key)
+                unmatched.append(cleaned)
+
+    return sorted(matched), unmatched
+
+
+def normalize_disliked_foods(
+    items: Iterable[str] | None = None,
+    disliked_text: str | None = None,
+) -> list[str]:
+    """Normalize 'Don't recommend' dish-name terms into sorted deduplicated lowercase strings."""
+    terms: set[str] = set()
+    if items:
+        for item in items:
+            for part in split_freeform_terms(str(item)):
+                terms.add(part.lower())
+    for part in split_freeform_terms(disliked_text):
+        terms.add(part.lower())
+    return sorted(terms)
 
 
 def tighten_diet(*diets: str | None) -> DietType:
@@ -175,6 +249,7 @@ def check_dish_safety(
     dish: Dish,
     effective_diet: str,
     effective_allergens: Iterable[str],
+    disliked_foods: Iterable[str] | None = None,
 ) -> list[tuple[str, str]]:
     """Return list of (error_code, human_message) violations for a dish. Empty = safe."""
     violations: list[tuple[str, str]] = []
@@ -200,8 +275,10 @@ def check_dish_safety(
         violations.append(
             (
                 "ALLERGEN_VIOLATION",
-                (f"Dish '{dish.name}' ({dish.id}) contains restricted allergen(s): "
-                f"{', '.join(matched_allergens)}."),
+                (
+                    f"Dish '{dish.name}' ({dish.id}) contains restricted allergen(s): "
+                    f"{', '.join(matched_allergens)}."
+                ),
             )
         )
 
@@ -212,8 +289,10 @@ def check_dish_safety(
             violations.append(
                 (
                     "DIET_VIOLATION",
-                    (f"Dish '{dish.name}' ({dish.id}) is not vegetarian "
-                    f"(veg_type={dish.veg_type})."),
+                    (
+                        f"Dish '{dish.name}' ({dish.id}) is not vegetarian "
+                        f"(veg_type={dish.veg_type})."
+                    ),
                 )
             )
     elif diet == "jain":
@@ -221,8 +300,10 @@ def check_dish_safety(
             violations.append(
                 (
                     "DIET_VIOLATION",
-                    (f"Dish '{dish.name}' ({dish.id}) is not Jain-friendly "
-                    f"(veg_type={dish.veg_type}, jain_friendly={dish.jain_friendly})."),
+                    (
+                        f"Dish '{dish.name}' ({dish.id}) is not Jain-friendly "
+                        f"(veg_type={dish.veg_type}, jain_friendly={dish.jain_friendly})."
+                    ),
                 )
             )
     elif diet == "eggetarian":
@@ -230,12 +311,30 @@ def check_dish_safety(
             violations.append(
                 (
                     "DIET_VIOLATION",
-                    (f"Dish '{dish.name}' ({dish.id}) violates eggetarian diet "
-                    f"(veg_type={dish.veg_type})."),
+                    (
+                        f"Dish '{dish.name}' ({dish.id}) violates eggetarian diet "
+                        f"(veg_type={dish.veg_type})."
+                    ),
                 )
             )
     elif diet != "nonveg":
         raise ServiceError("INVALID_DIET", f"Unsupported diet '{effective_diet}'", http_status=400)
+
+    # 4. 'Don't recommend' name-based filter (not an allergy guarantee, enforced in service layer).
+    if disliked_foods:
+        dish_name_lower = dish.name.lower()
+        for term in normalize_disliked_foods(disliked_foods):
+            if term in dish_name_lower:
+                violations.append(
+                    (
+                        "DISLIKED_FOOD_BLOCKED",
+                        (
+                            f"Dish '{dish.name}' ({dish.id}) matches your 'Don't recommend' "
+                            f"list ('{term}')."
+                        ),
+                    )
+                )
+                break
 
     return violations
 
@@ -244,8 +343,11 @@ def assert_dish_safe(
     dish: Dish,
     effective_diet: str,
     effective_allergens: Iterable[str],
+    disliked_foods: Iterable[str] | None = None,
 ) -> None:
-    violations = check_dish_safety(dish, effective_diet, effective_allergens)
+    violations = check_dish_safety(
+        dish, effective_diet, effective_allergens, disliked_foods=disliked_foods
+    )
     if violations:
         code, message = violations[0]
         raise ServiceError(code, message, http_status=422)
@@ -278,6 +380,7 @@ def compute_cart_hash(
         "total_rupees": total_rupees,
         "effective_diet": effective_diet,
         "effective_allergens": sorted(effective_allergens),
+        "disliked_foods": sorted(user.disliked_foods or []),
         "effective_max_budget": effective_max_budget,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

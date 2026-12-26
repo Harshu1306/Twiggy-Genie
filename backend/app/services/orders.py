@@ -87,7 +87,9 @@ def _load_and_validate_cart_for_order(
         dish = dishes_map.get(item.dish_id)
         if dish is None:
             raise ServiceError("DISH_NOT_FOUND", f"Dish '{item.dish_id}' no longer exists.", 404)
-        assert_dish_safe(dish, effective_diet, effective_allergens)
+        assert_dish_safe(
+            dish, effective_diet, effective_allergens, disliked_foods=user.disliked_foods
+        )
         subtotal += dish.price * item.quantity
         prep_times.append(dish.prep_minutes)
         hash_items.append((dish.id, item.quantity, dish.price))

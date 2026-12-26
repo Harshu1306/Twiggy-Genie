@@ -88,14 +88,18 @@ class EvalTokenResponse(BaseModel):
 
 class ProfileUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
-    address: str | None = Field(default=None, min_length=1, max_length=500)
+    address: str | None = Field(default=None, max_length=500)
     city: str | None = Field(default=None, min_length=1, max_length=64)
     lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     lng: float | None = Field(default=None, ge=-180.0, le=180.0)
     diet: DietType | None = None
     allergens: list[str] | None = None
+    allergen_text: str | None = Field(default=None, max_length=500)
+    disliked_foods: list[str] | None = None
+    disliked_foods_text: str | None = Field(default=None, max_length=500)
     default_budget: int | None = Field(default=None, gt=0)
     clear_default_budget: bool = False
+    preferences_configured: bool | None = None
 
     @field_validator("default_budget", mode="before")
     @classmethod
@@ -115,9 +119,19 @@ class UserProfileOut(BaseModel):
     lng: float
     diet: DietType
     allergens: list[str]
+    disliked_foods: list[str] = Field(default_factory=list)
     default_budget: int | None
+    preferences_configured: bool = False
     profile_version: int
     created_at: datetime
+
+
+class ProfileUpdateResponse(UserProfileOut):
+    unmatched_allergens: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    removed_cart_items: list[str] = Field(default_factory=list)
+    location_fallback_used: bool = False
+    cart: dict[str, object] | None = None
 
 
 class AuthResponse(BaseModel):

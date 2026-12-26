@@ -12,6 +12,7 @@ from app.schemas.auth import (
     EvalTokenResponse,
     LoginRequest,
     ProfileUpdateRequest,
+    ProfileUpdateResponse,
     SignupRequest,
     TokenCreatedOut,
     TokenCreateRequest,
@@ -84,11 +85,10 @@ def get_profile_endpoint(current_user: User = Depends(get_current_user)) -> User
     return UserProfileOut.model_validate(current_user)
 
 
-@router.put("/api/profile", response_model=UserProfileOut)
+@router.put("/api/profile", response_model=ProfileUpdateResponse)
 def update_profile_endpoint(
     payload: ProfileUpdateRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> UserProfileOut:
-    updated = auth_service.update_profile(db, current_user, payload)
-    return UserProfileOut.model_validate(updated)
+) -> ProfileUpdateResponse:
+    return auth_service.update_profile(db, current_user, payload)

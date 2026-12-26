@@ -5,6 +5,7 @@ import type {
   ChatSession,
   DietType,
   OrderSummary,
+  ProfileUpdateResponse,
   ToolTraceItem,
   UserProfile,
 } from "./types";
@@ -157,11 +158,17 @@ export async function updateProfile(payload: {
   name?: string;
   address?: string;
   city?: string;
+  lat?: number;
+  lng?: number;
   diet?: DietType;
   allergens?: string[];
+  allergen_text?: string;
+  disliked_foods?: string[];
+  disliked_foods_text?: string;
   default_budget?: number | null;
   clear_default_budget?: boolean;
-}): Promise<UserProfile> {
+  preferences_configured?: boolean;
+}): Promise<ProfileUpdateResponse> {
   return apiFetch("/api/profile", {
     method: "PUT",
     body: JSON.stringify(payload),

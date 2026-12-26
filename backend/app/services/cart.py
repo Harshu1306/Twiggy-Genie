@@ -11,6 +11,7 @@ from app.services.guardrails import (
     apply_cart_restrictions,
     assert_dish_safe,
     assert_restaurant_open,
+    check_dish_safety,
 )
 
 
@@ -182,7 +183,7 @@ def add_to_cart(
 
     # Enforce closed-restaurant and dish safety guardrails BEFORE mutating cart items.
     assert_restaurant_open(restaurant)
-    assert_dish_safe(dish, effective_diet, effective_allergens)
+    assert_dish_safe(dish, effective_diet, effective_allergens, disliked_foods=user.disliked_foods)
 
     # Single restaurant per cart check.
     if existing_items and cart.restaurant_id and cart.restaurant_id != dish.restaurant_id:
@@ -262,3 +263,79 @@ def clear_cart(session: Session, user: User) -> CartSummary:
         effective_allergens=list(user.allergens or []),
         effective_max_budget=None,
     )
+
+
+def recheck_cart_after_profile_update(
+    session: Session, user: User
+) -> tuple[list[str], list[str], CartSummary]:
+    """Re-validate every item in the user's cart after preferences change; remove unsafe items."""
+    cart = get_or_create_cart(session, user)
+    effective_diet, effective_allergens, effective_max_budget = apply_cart_restrictions(
+        cart, user
+    )
+    items = list(session.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all())
+    removed_names: list[str] = []
+    warnings: list[str] = []
+
+    if items:
+        restaurant = session.get(Restaurant, cart.restaurant_id) if cart.restaurant_id else None
+        city_mismatch = (
+            restaurant is not None and restaurant.city.lower() != user.city.strip().lower()
+        )
+        closed_rest = restaurant is not None and not restaurant.is_open
+
+        dishes_map = {
+            d.id: d
+            for d in session.scalars(
+                select(Dish).where(Dish.id.in_([ci.dish_id for ci in items]))
+            ).all()
+        }
+
+        if city_mismatch or closed_rest:
+            reason = (
+                f"restaurant is in {restaurant.city}, outside your selected city ({user.city})"
+                if city_mismatch and restaurant is not None
+                else "restaurant is currently closed"
+            )
+            for ci in items:
+                dish = dishes_map.get(ci.dish_id)
+                removed_names.append(dish.name if dish else ci.dish_id)
+                session.delete(ci)
+            cart.restaurant_id = None
+            cart.cart_version += 1
+            warnings.append(f"Cleared cart because the {reason}.")
+        else:
+            remaining = 0
+            for ci in items:
+                dish = dishes_map.get(ci.dish_id)
+                if dish is None:
+                    session.delete(ci)
+                    continue
+                violations = check_dish_safety(
+                    dish,
+                    effective_diet,
+                    effective_allergens,
+                    disliked_foods=user.disliked_foods,
+                )
+                if violations:
+                    removed_names.append(dish.name)
+                    warnings.append(
+                        f"Removed '{dish.name}' from your cart: {violations[0][1]}"
+                    )
+                    session.delete(ci)
+                else:
+                    remaining += 1
+
+            if removed_names:
+                if remaining == 0:
+                    cart.restaurant_id = None
+                cart.cart_version += 1
+
+        if removed_names:
+            cart.updated_at = utcnow()
+            session.flush()
+
+    summary = build_cart_summary(
+        session, user, cart, effective_diet, effective_allergens, effective_max_budget
+    )
+    return removed_names, warnings, summary

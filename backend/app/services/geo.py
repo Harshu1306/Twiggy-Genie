@@ -39,9 +39,26 @@ def get_city_coords(city: str) -> tuple[float, float]:
     return CITY_CENTROIDS["Bengaluru"]
 
 
+# Maximum distance (km) from a city's centroid before falling back to the city default.
+MAX_CITY_DISTANCE_KM = 50.0
+
+
 def default_city_address(city: str) -> str:
     canonical = normalize_city(city)
     return f"City Center, {canonical}"
+
+
+def resolve_location_for_city(
+    city: str, lat: float | None, lng: float | None
+) -> tuple[float, float, bool]:
+    """Resolve user coordinates for a city; fall back to city default if omitted or >50 km away."""
+    default_lat, default_lng = get_city_coords(city)
+    if lat is None or lng is None:
+        return default_lat, default_lng, False
+    dist = haversine_km(lat, lng, default_lat, default_lng)
+    if dist > MAX_CITY_DISTANCE_KM:
+        return default_lat, default_lng, True
+    return lat, lng, False
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:

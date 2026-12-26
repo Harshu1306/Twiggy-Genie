@@ -92,8 +92,10 @@ def search_restaurants(
 
         matching_dishes: list[tuple[Dish, int]] = []
         for dish in rest.dishes:
-            # Always evaluate dish safety against user's effective diet & allergens.
-            if check_dish_safety(dish, effective_diet, effective_allergens):
+            # Always evaluate dish safety against user's effective diet, allergens, & disliked foods.
+            if check_dish_safety(
+                dish, effective_diet, effective_allergens, disliked_foods=user.disliked_foods
+            ):
                 continue
             if max_dish_price is not None and dish.price > max_dish_price:
                 continue
@@ -191,7 +193,9 @@ def get_menu(
     safe_etas: list[int] = []
 
     for dish in sorted(rest.dishes, key=lambda d: d.id):
-        violations = check_dish_safety(dish, effective_diet, effective_allergens)
+        violations = check_dish_safety(
+            dish, effective_diet, effective_allergens, disliked_foods=user.disliked_foods
+        )
         is_safe = len(violations) == 0
         d_eta = dish_eta_minutes(dish.prep_minutes, t_mins)
 

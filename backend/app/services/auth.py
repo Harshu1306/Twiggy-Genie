@@ -5,19 +5,31 @@ import secrets
 import uuid
 
 from pwdlib import PasswordHash
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app.models import ApiToken, User, utcnow
+from app.models import ApiToken, ChatSession, User, utcnow
 from app.schemas.auth import (
     EvalTokenRequest,
     LoginRequest,
     ProfileUpdateRequest,
+    ProfileUpdateResponse,
     SignupRequest,
 )
+from app.services import cart as cart_service
 from app.services.errors import ServiceError
-from app.services.geo import default_city_address, get_city_coords, normalize_city
-from app.services.guardrails import canonicalize_allergens
+from app.services.geo import (
+    default_city_address,
+    get_city_coords,
+    normalize_city,
+    resolve_location_for_city,
+)
+from app.services.guardrails import (
+    DATASET_ALLERGENS,
+    canonicalize_allergens,
+    normalize_disliked_foods,
+    resolve_allergen_inputs,
+)
 
 password_hasher = PasswordHash.recommended()
 
@@ -166,43 +178,136 @@ def revoke_user_token(session: Session, user: User, token_id: uuid.UUID) -> None
     session.commit()
 
 
-def update_profile(session: Session, user: User, req: ProfileUpdateRequest) -> User:
+def update_profile(
+    session: Session, user: User, req: ProfileUpdateRequest
+) -> ProfileUpdateResponse:
     changed = False
+    warnings: list[str] = []
+    unmatched_allergens: list[str] = []
+    location_fallback_used = False
+
     if req.name is not None:
-        user.name = req.name.strip()
+        cleaned_name = req.name.strip()
+        if cleaned_name != user.name:
+            user.name = cleaned_name
+            changed = True
+
+    target_city = normalize_city(req.city) if req.city is not None else user.city
+    if req.city is not None and target_city != user.city:
+        user.city = target_city
         changed = True
+
     if req.address is not None:
-        user.address = req.address.strip()
+        cleaned_addr = req.address.strip() or default_city_address(target_city)
+        if cleaned_addr != user.address:
+            user.address = cleaned_addr
+            changed = True
+    elif req.city is not None and user.address.startswith("City Center,"):
+        user.address = default_city_address(target_city)
         changed = True
-    if req.city is not None:
-        city = normalize_city(req.city)
-        user.city = city
-        if req.lat is None and req.lng is None:
-            user.lat, user.lng = get_city_coords(city)
-        changed = True
-    if req.lat is not None:
-        user.lat = req.lat
-        changed = True
-    if req.lng is not None:
-        user.lng = req.lng
-        changed = True
-    if req.diet is not None:
+
+    if req.lat is not None and req.lng is not None:
+        resolved_lat, resolved_lng, fell_back = resolve_location_for_city(
+            target_city, req.lat, req.lng
+        )
+        location_fallback_used = fell_back
+        if fell_back:
+            warnings.append(
+                f"Your current location is far from {target_city}, so we are using "
+                f"{target_city}'s default location."
+            )
+        if resolved_lat != user.lat or resolved_lng != user.lng:
+            user.lat, user.lng = resolved_lat, resolved_lng
+            changed = True
+    elif req.city is not None:
+        default_lat, default_lng = get_city_coords(target_city)
+        if default_lat != user.lat or default_lng != user.lng:
+            user.lat, user.lng = default_lat, default_lng
+            changed = True
+
+    if req.diet is not None and req.diet != user.diet:
         user.diet = req.diet
         changed = True
-    if req.allergens is not None:
-        user.allergens = canonicalize_allergens(req.allergens)
-        changed = True
+
+    if req.allergens is not None or req.allergen_text is not None:
+        base_allergens = req.allergens if req.allergens is not None else list(user.allergens or [])
+        matched, unmatched = resolve_allergen_inputs(base_allergens, req.allergen_text)
+        unmatched_allergens = unmatched
+        if unmatched:
+            supported = ", ".join(sorted(DATASET_ALLERGENS))
+            warnings.append(
+                f"We cannot guarantee safety for: {', '.join(unmatched)}. "
+                f"Our menu dataset only tracks these allergens: {supported}."
+            )
+        if matched != list(user.allergens or []):
+            user.allergens = matched
+            changed = True
+
+    if req.disliked_foods is not None or req.disliked_foods_text is not None:
+        new_disliked = normalize_disliked_foods(req.disliked_foods, req.disliked_foods_text)
+        if new_disliked != list(user.disliked_foods or []):
+            user.disliked_foods = new_disliked
+            changed = True
+
     if req.clear_default_budget:
-        user.default_budget = None
-        changed = True
-    elif req.default_budget is not None:
+        if user.default_budget is not None:
+            user.default_budget = None
+            changed = True
+    elif req.default_budget is not None and req.default_budget != user.default_budget:
         user.default_budget = req.default_budget
         changed = True
 
+    target_configured = (
+        req.preferences_configured if req.preferences_configured is not None else True
+    )
+    if user.preferences_configured != target_configured:
+        user.preferences_configured = target_configured
+        changed = True
+
+    removed_cart_items: list[str] = []
     if changed:
-        # Incrementing profile_version invalidates any outstanding order confirmation IDs.
+        # 1. Bump profile_version -> invalidates every pending OrderConfirmation via cart_hash.
         user.profile_version += 1
         user.updated_at = utcnow()
+        # 2. Clear pending confirmation state on all active Genie chat sessions for this user.
+        session.execute(
+            update(ChatSession)
+            .where(ChatSession.user_id == user.id)
+            .values(
+                pending_confirmation_id=None,
+                pending_confirmation_step=0,
+                pending_budget_override_needed=False,
+            )
+        )
+        session.flush()
+        # 3. Recheck the current cart against updated preferences & remove incompatible items.
+        removed_cart_items, cart_warnings, cart_summary = (
+            cart_service.recheck_cart_after_profile_update(session, user)
+        )
+        warnings.extend(cart_warnings)
         session.commit()
         session.refresh(user)
-    return user
+    else:
+        cart_summary = cart_service.view_cart(session, user)
+
+    return ProfileUpdateResponse(
+        id=user.id,
+        email=user.email,
+        name=user.name,
+        address=user.address,
+        city=user.city,
+        lat=user.lat,
+        lng=user.lng,
+        diet=user.diet,  # type: ignore[arg-type]
+        allergens=list(user.allergens or []),
+        disliked_foods=list(user.disliked_foods or []),
+        default_budget=user.default_budget,
+        preferences_configured=user.preferences_configured,
+        profile_version=user.profile_version,
+        created_at=user.created_at,
+        unmatched_allergens=unmatched_allergens,
+        warnings=warnings,
+        removed_cart_items=removed_cart_items,
+        location_fallback_used=location_fallback_used,
+        cart=cart_summary.model_dump(mode="json"),
+    )

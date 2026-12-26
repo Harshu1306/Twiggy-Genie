@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { CartPanel } from "@/components/CartPanel";
 import { ChatPanel } from "@/components/ChatPanel";
+import { PreferencesPanel } from "@/components/PreferencesPanel";
 import {
   clearCart,
   clearStoredToken,
@@ -27,6 +28,7 @@ import type {
   CartSummary,
   ChatMessage,
   OrderSummary,
+  ProfileUpdateResponse,
   UserProfile,
 } from "@/lib/types";
 
@@ -203,6 +205,15 @@ export default function HomePage() {
     });
   }
 
+  function handlePreferencesSaved(updated: ProfileUpdateResponse) {
+    setProfile(updated);
+    if (updated.cart) {
+      setCart(updated.cart);
+    }
+    setPendingConfirmationStep(0);
+    setPendingBudgetOverride(false);
+  }
+
   function handleLogout() {
     clearStoredToken();
     router.replace("/login");
@@ -240,6 +251,11 @@ export default function HomePage() {
               {profile.allergens.length > 0 && (
                 <span className="rounded-full bg-rose-100 px-2.5 py-0.5 font-medium text-rose-800">
                   no {profile.allergens.join(", ")}
+                </span>
+              )}
+              {profile.disliked_foods && profile.disliked_foods.length > 0 && (
+                <span className="rounded-full bg-slate-200 px-2.5 py-0.5 font-medium text-slate-700">
+                  skip {profile.disliked_foods.join(", ")}
                 </span>
               )}
               {profile.default_budget && (
@@ -292,6 +308,16 @@ export default function HomePage() {
         </section>
 
         <aside className="space-y-4 lg:col-span-4">
+          <PreferencesPanel
+            profile={profile}
+            defaultOpen={
+              !profile.preferences_configured &&
+              orders.length === 0 &&
+              messages.length === 0
+            }
+            onSaved={handlePreferencesSaved}
+          />
+
           <CartPanel
             cart={cart}
             busy={cartBusy || streaming}

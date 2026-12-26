@@ -66,6 +66,7 @@ USER PROFILE (authoritative):
 - Delivery address: {user.address}
 - Diet: {user.diet}
 - Allergens: {json.dumps(user.allergens)}
+- Don't recommend (blocked by dish name): {json.dumps(user.disliked_foods or [])}
 - Default budget: {f"₹{user.default_budget}" if user.default_budget else "none"}
 
 CURRENT CART STATE:
