@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { CartPanel } from "@/components/CartPanel";
 import { ChatPanel } from "@/components/ChatPanel";
+import { DishIllustration } from "@/components/DishIllustration";
 import { PreferencesPanel } from "@/components/PreferencesPanel";
 import {
   clearCart,
@@ -43,6 +44,9 @@ export default function HomePage() {
   const [cartBusy, setCartBusy] = useState(false);
   const [pendingConfirmationStep, setPendingConfirmationStep] = useState(0);
   const [pendingBudgetOverride, setPendingBudgetOverride] = useState(false);
+  const [cuisineByRestaurantId, setCuisineByRestaurantId] = useState<
+    Record<string, string>
+  >({});
 
   const initWorkspace = useCallback(async () => {
     const token = getStoredToken();
@@ -143,6 +147,28 @@ export default function HomePage() {
         );
       },
       onToolResult(tr) {
+        // Capture restaurant_id -> cuisine from existing MCP tool responses for illustration fallback
+        if (tr.ok !== false && tr.result) {
+          const discovered: Record<string, string> = {};
+          if (
+            tr.name === "search_restaurants" &&
+            Array.isArray(tr.result.restaurants)
+          ) {
+            for (const r of tr.result.restaurants as Record<string, unknown>[]) {
+              if (typeof r.id === "string" && typeof r.cuisine === "string") {
+                discovered[r.id] = r.cuisine;
+              }
+            }
+          } else if (tr.name === "get_menu" && tr.result.restaurant) {
+            const r = tr.result.restaurant as Record<string, unknown>;
+            if (typeof r.id === "string" && typeof r.cuisine === "string") {
+              discovered[r.id] = r.cuisine;
+            }
+          }
+          if (Object.keys(discovered).length > 0) {
+            setCuisineByRestaurantId((prev) => ({ ...prev, ...discovered }));
+          }
+        }
         setMessages((prev) =>
           prev.map((m) => {
             if (m.id !== assistantMsgId) return m;
@@ -320,6 +346,11 @@ export default function HomePage() {
 
           <CartPanel
             cart={cart}
+            restaurantCuisine={
+              cart?.restaurant_id
+                ? cuisineByRestaurantId[cart.restaurant_id]
+                : undefined
+            }
             busy={cartBusy || streaming}
             onUpdateQty={handleUpdateQty}
             onClear={handleClearCart}
@@ -327,11 +358,18 @@ export default function HomePage() {
 
           {/* Recent Orders */}
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-            <div className="mb-2 flex items-center gap-2">
-              <History className="h-4 w-4 text-slate-500" />
-              <h2 className="text-sm font-semibold text-slate-900">
-                Recent Orders
-              </h2>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-slate-500" />
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Recent Orders
+                </h2>
+              </div>
+              {orders.length > 0 && (
+                <span className="text-[10px] text-slate-400">
+                  Illustrative image
+                </span>
+              )}
             </div>
             {orders.length === 0 ? (
               <p className="text-xs text-slate-500">
@@ -340,20 +378,27 @@ export default function HomePage() {
             ) : (
               <ul className="divide-y divide-slate-100 text-xs">
                 {orders.slice(0, 5).map((ord) => (
-                  <li key={ord.id} className="py-2">
-                    <div className="flex items-center justify-between font-semibold text-slate-800">
-                      <span>{ord.restaurant_name}</span>
-                      <span>₹{ord.total_rupees}</span>
-                    </div>
-                    <div className="mt-0.5 flex items-center justify-between text-[11px] text-slate-500">
-                      <span className="truncate">
-                        {ord.items
-                          .map((i) => `${i.quantity}x ${i.dish_name}`)
-                          .join(", ")}
-                      </span>
-                      <span className="ml-2 shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium">
-                        {ord.status}
-                      </span>
+                  <li key={ord.id} className="flex items-center gap-2.5 py-2.5">
+                    <DishIllustration
+                      dishName={ord.items[0]?.dish_name}
+                      cuisine={cuisineByRestaurantId[ord.restaurant_id]}
+                      size="sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2 font-semibold text-slate-800">
+                        <span className="truncate">{ord.restaurant_name}</span>
+                        <span className="shrink-0">₹{ord.total_rupees}</span>
+                      </div>
+                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                        <span className="truncate">
+                          {ord.items
+                            .map((i) => `${i.quantity}x ${i.dish_name}`)
+                            .join(", ")}
+                        </span>
+                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium">
+                          {ord.status}
+                        </span>
+                      </div>
                     </div>
                   </li>
                 ))}

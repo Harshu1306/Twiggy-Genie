@@ -2,7 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Check, Loader2, Send, Sparkles } from "lucide-react";
+import { extractSuggestedDishes } from "@/lib/dishIllustration";
 import type { ChatMessage, OrderSummary } from "@/lib/types";
+import { DishIllustration } from "./DishIllustration";
 import { OrderTracker } from "./OrderTracker";
 import { ToolTrace } from "./ToolTrace";
 
@@ -45,7 +47,7 @@ export function ChatPanel({
   }
 
   return (
-    <div className="flex h-[calc(100vh-8.5rem)] flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
+    <div className="flex min-h-[65vh] flex-col rounded-2xl border border-slate-200 bg-white shadow-sm lg:h-[calc(100vh-8.5rem)]">
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
         <div className="flex items-center gap-2">
           <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-orange-600 text-white">
@@ -88,43 +90,98 @@ export function ChatPanel({
           </div>
         )}
 
-        {messages.map((msg) => (
-          <div
-            key={msg.id}
-            className={`flex ${
-              msg.role === "user" ? "justify-end" : "justify-start"
-            }`}
-          >
+        {messages.map((msg) => {
+          const suggestedDishes =
+            msg.role === "assistant" && !msg.order
+              ? extractSuggestedDishes(msg.tool_calls, msg.content)
+              : [];
+
+          return (
             <div
-              className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-                msg.role === "user"
-                  ? "bg-slate-900 text-white"
-                  : "border border-slate-200 bg-white text-slate-800 shadow-xs"
+              key={msg.id}
+              className={`flex ${
+                msg.role === "user" ? "justify-end" : "justify-start"
               }`}
             >
-              {msg.role === "assistant" && msg.tool_calls && (
-                <ToolTrace items={msg.tool_calls} />
-              )}
+              <div
+                className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed sm:max-w-[85%] ${
+                  msg.role === "user"
+                    ? "bg-slate-900 text-white"
+                    : "border border-slate-200 bg-white text-slate-800 shadow-xs"
+                }`}
+              >
+                {msg.role === "assistant" && msg.tool_calls && (
+                  <ToolTrace items={msg.tool_calls} />
+                )}
 
-              <div className="whitespace-pre-wrap">{msg.content}</div>
+                <div className="whitespace-pre-wrap">{msg.content}</div>
 
-              {msg.role === "assistant" && msg.order && (
-                <OrderTracker
-                  initialOrder={msg.order}
-                  onOrderChanged={onOrderChanged}
-                />
-              )}
+                {suggestedDishes.length > 0 && (
+                  <div className="mt-3 space-y-1.5">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {suggestedDishes.map((dish) => (
+                        <div
+                          key={`${dish.dishId}-${dish.dishName}`}
+                          className="flex items-center gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-2"
+                        >
+                          <DishIllustration
+                            dishName={dish.dishName}
+                            cuisine={dish.cuisine}
+                            size="md"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-semibold text-slate-900">
+                              {dish.quantity ? `${dish.quantity}x ` : ""}
+                              {dish.dishName}
+                            </div>
+                            {dish.restaurantName && (
+                              <div className="truncate text-[11px] text-slate-500">
+                                {dish.restaurantName}
+                              </div>
+                            )}
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                              <span className="font-semibold text-slate-900">
+                                ₹{dish.price}
+                              </span>
+                              {dish.vegType && (
+                                <span className="rounded bg-white px-1.5 py-0.5 text-[10px] capitalize text-slate-600 ring-1 ring-slate-200">
+                                  {dish.vegType}
+                                </span>
+                              )}
+                              {typeof dish.spiceLevel === "number" && (
+                                <span className="text-[10px] text-slate-500">
+                                  spice {dish.spiceLevel}/5
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-[10px] text-slate-400">
+                      Illustrative image
+                    </p>
+                  </div>
+                )}
 
-              {msg.role === "assistant" && msg.metrics && (
-                <div className="mt-2 flex flex-wrap gap-2 border-t border-slate-100 pt-1.5 text-[10px] text-slate-400">
-                  <span>{msg.metrics.tool_call_count} tool calls</span>
-                  <span>·</span>
-                  <span>{Math.round(msg.metrics.latency_ms)} ms</span>
-                </div>
-              )}
+                {msg.role === "assistant" && msg.order && (
+                  <OrderTracker
+                    initialOrder={msg.order}
+                    onOrderChanged={onOrderChanged}
+                  />
+                )}
+
+                {msg.role === "assistant" && msg.metrics && (
+                  <div className="mt-2 flex flex-wrap gap-2 border-t border-slate-100 pt-1.5 text-[10px] text-slate-400">
+                    <span>{msg.metrics.tool_call_count} tool calls</span>
+                    <span>·</span>
+                    <span>{Math.round(msg.metrics.latency_ms)} ms</span>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
 
         {streaming && (
           <div className="flex items-center gap-2 text-xs text-slate-500">

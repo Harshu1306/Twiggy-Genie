@@ -2,9 +2,11 @@
 
 import { Clock, Minus, Plus, ShieldCheck, ShoppingBag, Trash2 } from "lucide-react";
 import type { CartSummary } from "@/lib/types";
+import { DishIllustration } from "./DishIllustration";
 
 interface CartPanelProps {
   cart: CartSummary | null;
+  restaurantCuisine?: string | null;
   busy?: boolean;
   onUpdateQty: (dishId: string, qty: number) => void;
   onClear: () => void;
@@ -12,6 +14,7 @@ interface CartPanelProps {
 
 export function CartPanel({
   cart,
+  restaurantCuisine,
   busy,
   onUpdateQty,
   onClear,
@@ -84,14 +87,21 @@ export function CartPanel({
             {cart.items.map((item) => (
               <li
                 key={item.dish_id}
-                className="flex items-center justify-between gap-2 py-2.5"
+                className="flex items-center justify-between gap-2.5 py-2.5"
               >
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-medium text-slate-900">
-                    {item.dish_name}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    ₹{item.unit_price} · {item.veg_type} · spice {item.spice_level}/5
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <DishIllustration
+                    dishName={item.dish_name}
+                    cuisine={restaurantCuisine}
+                    size="sm"
+                  />
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-medium text-slate-900">
+                      {item.dish_name}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      ₹{item.unit_price} · {item.veg_type} · spice {item.spice_level}/5
+                    </div>
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -125,6 +135,10 @@ export function CartPanel({
               </li>
             ))}
           </ul>
+
+          <div className="px-4 py-1.5 text-[10px] text-slate-400">
+            Illustrative image
+          </div>
 
           <div className="space-y-1 bg-slate-50/70 px-4 py-3 text-xs">
             <div className="flex justify-between text-slate-500">

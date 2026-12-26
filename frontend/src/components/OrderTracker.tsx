@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Check, Clock, Package, XCircle } from "lucide-react";
 import { cancelOrder, subscribeOrderEvents } from "@/lib/api";
 import type { OrderStatus, OrderSummary } from "@/lib/types";
+import { DishIllustration } from "./DishIllustration";
 
 const STEPS: { key: OrderStatus; label: string }[] = [
   { key: "PLACED", label: "Placed" },
@@ -98,8 +99,22 @@ export function OrderTracker({
         </div>
       </div>
 
-      <div className="mt-1 text-[11px] text-slate-600">
-        {order.restaurant_name} → {order.delivery_address}
+      <div className="mt-2 flex items-center gap-2.5">
+        <DishIllustration
+          dishName={order.items[0]?.dish_name}
+          size="sm"
+        />
+        <div className="min-w-0 text-[11px] text-slate-600">
+          <div className="truncate font-medium text-slate-800">
+            {order.items
+              .map((i) => `${i.quantity}x ${i.dish_name}`)
+              .join(", ")}
+          </div>
+          <div className="truncate">
+            {order.restaurant_name} → {order.delivery_address}
+          </div>
+          <div className="text-[10px] text-slate-400">Illustrative image</div>
+        </div>
       </div>
 
       {!isCancelled && (
