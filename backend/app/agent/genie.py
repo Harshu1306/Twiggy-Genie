@@ -37,15 +37,26 @@ def _build_system_prompt(
         if chat_session.pending_confirmation_step == 1:
             pending_state = (
                 f"awaiting FIRST user confirmation for preview "
-                f"(confirmation_id={chat_session.pending_confirmation_id})"
+                f"(confirmation_id={chat_session.pending_confirmation_id}). "
+                f"IMPORTANT: The preview is ALREADY generated. If the user confirms "
+                f"(e.g., says 'yes'), call `place_order(confirmation_id="
+                f"\"{chat_session.pending_confirmation_id}\")` DIRECTLY without calling "
+                f"`preview_order`, `view_cart`, or `add_to_cart` again."
             )
         elif chat_session.pending_confirmation_step == 2:
             pending_state = (
                 f"awaiting SECOND user confirmation for high-value >₹2,000 order "
-                f"(second_confirmation_id={chat_session.pending_confirmation_id})"
+                f"(second_confirmation_id={chat_session.pending_confirmation_id}). "
+                f"IMPORTANT: If the user confirms again (e.g., says 'yes'), call "
+                f"`place_order(confirmation_id=\"{chat_session.pending_confirmation_id}\")` "
+                f"DIRECTLY without calling `preview_order` again."
             )
     elif chat_session.pending_budget_override_needed:
-        pending_state = "awaiting user agreement to exceed profile default_budget"
+        pending_state = (
+            "awaiting user agreement to exceed profile default_budget. "
+            "If the user agrees (e.g. 'yes, override my budget'), call "
+            "`preview_order(override_profile_budget=True)` directly."
+        )
 
     return f"""You are Twiggy Genie, a safe and helpful AI food-ordering assistant for Twiggy.
 

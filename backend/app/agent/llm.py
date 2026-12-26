@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from abc import ABC, abstractmethod
@@ -9,6 +10,39 @@ from typing import Any
 import httpx
 
 from app.config import Settings, get_settings
+
+
+async def _post_with_retry(
+    url: str,
+    *,
+    json_body: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    max_attempts: int = 6,
+) -> dict[str, Any]:
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(url, headers=headers, json=json_body)
+                if resp.status_code in (429, 502, 503) and attempt + 1 < max_attempts:
+                    retry_after = resp.headers.get("retry-after")
+                    wait_sec = (
+                        float(retry_after)
+                        if retry_after and retry_after.replace(".", "", 1).isdigit()
+                        else (3.0 * (2**attempt))
+                    )
+                    await asyncio.sleep(min(wait_sec, 45.0))
+                    continue
+                resp.raise_for_status()
+                return dict(resp.json())
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                await asyncio.sleep(min(3.0 * (2**attempt), 30.0))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 # Approximate USD per 1M tokens for cost reporting in evals/metrics.
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
@@ -198,12 +232,13 @@ class GeminiProvider(LLMProvider):
 
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{self.model}:generateContent"
         )
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        data = await _post_with_retry(
+            url,
+            headers={"x-goog-api-key": self.api_key},
+            json_body=body,
+        )
 
         candidates = data.get("candidates") or []
         parts_out = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
@@ -301,14 +336,11 @@ class GroqProvider(LLMProvider):
             body["tools"] = openai_tools
             body["tool_choice"] = "auto"
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json=body,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        data = await _post_with_retry(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json_body=body,
+        )
 
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
