@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: twiggy-genie-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install .
+    preDeployCommand: alembic upgrade head && python -m scripts.seed
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: APP_ENV
+        value: production
+      - key: BACKEND_BASE_URL
+        value: http://127.0.0.1:10000
+      - key: CORS_ORIGINS
+        sync: false
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+      - key: ORDER_SIM_OFFSETS_SEC
+        value: "15,45,90,150"
+      - key: DELIVERY_SPEED_KMH
+        value: "25.0"
