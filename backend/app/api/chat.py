@@ -117,6 +117,7 @@ async def send_message_sse_endpoint(
             user_text=payload.content,
             bearer_token=raw_token,
             mcp_url=mcp_url,
+            is_retry=payload.is_retry,
         ),
         media_type="text/event-stream",
         headers={

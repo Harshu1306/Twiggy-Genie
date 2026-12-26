@@ -37,3 +37,4 @@ class ChatSessionDetailOut(ChatSessionOut):
 
 class ChatSendMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
+    is_retry: bool = False

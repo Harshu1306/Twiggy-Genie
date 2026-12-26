@@ -15,7 +15,7 @@ from app.agent.confirmation import (
     is_budget_override_confirmation,
     is_explicit_confirmation,
 )
-from app.agent.llm import LLMProvider, get_llm_provider
+from app.agent.llm import LLMProvider, LLMServiceBusyError, get_llm_provider
 from app.agent.mcp_client import TwiggyMCPClient
 from app.db import get_session_factory
 from app.models import ChatMessage, ChatSession, Order, OrderConfirmation, User, utcnow
@@ -146,31 +146,40 @@ async def run_genie_turn_sse(
     bearer_token: str,
     mcp_url: str,
     llm_provider: LLMProvider | None = None,
+    is_retry: bool = False,
 ) -> AsyncIterator[str]:
     """Run one user turn through Genie (real MCP client of /mcp) and stream SSE events."""
     started = time.perf_counter()
     provider = llm_provider or get_llm_provider()
 
-    # 1. Persist user message and snapshot state from DB.
+    # 1. Persist user message (deduping if retrying a failed turn) and snapshot state from DB.
     with get_session_factory()() as db:
         user = db.get(User, user_id)
         chat_session = db.scalar(
             select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id)
         )
         if user is None or chat_session is None:
-            yield _format_sse("error", {"message": "Chat session not found."})
+            yield _format_sse("error", {"message": "Chat session not found.", "retryable": False})
             return
 
         if not chat_session.title:
             chat_session.title = user_text.strip()[:80]
 
-        user_msg = ChatMessage(
-            session_id=chat_session.id,
-            role="user",
-            content=user_text,
-            created_at=utcnow(),
+        last_msg = db.scalar(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == chat_session.id)
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
         )
-        db.add(user_msg)
+        if is_retry and last_msg is not None and last_msg.role == "user" and last_msg.content == user_text:
+            user_msg = last_msg
+        else:
+            user_msg = ChatMessage(
+                session_id=chat_session.id,
+                role="user",
+                content=user_text,
+                created_at=utcnow(),
+            )
+            db.add(user_msg)
         chat_session.updated_at = utcnow()
         db.commit()
         user_msg_id = str(user_msg.id)
@@ -209,6 +218,7 @@ async def run_genie_turn_sse(
 
     preview_called_this_turn = False
     place_order_called_this_turn = False
+    placed_order_this_turn: dict[str, Any] | None = None
     tool_trace: list[dict[str, Any]] = []
     total_input_tokens = 0
     total_output_tokens = 0
@@ -261,7 +271,16 @@ async def run_genie_turn_sse(
                     # Code-level confirmation gate on place_order (NEVER relies on LLM self-restraint).
                     blocked_result: dict[str, Any] | None = None
                     if tc.name == "place_order":
-                        if preview_called_this_turn:
+                        if is_retry:
+                            blocked_result = {
+                                "ok": False,
+                                "error_code": "RETRY_ORDER_BLOCKED",
+                                "message": (
+                                    "Orders are never placed or repeated on a retry. "
+                                    "Show the current cart preview and ask the user for a fresh 'yes'."
+                                ),
+                            }
+                        elif preview_called_this_turn:
                             blocked_result = {
                                 "ok": False,
                                 "error_code": "USER_CONFIRMATION_REQUIRED",
@@ -337,6 +356,7 @@ async def run_genie_turn_sse(
                             pending_conf_id = None
                             pending_conf_step = 0
                             pending_budget_override = False
+                            placed_order_this_turn = dict(result["order"])
                             yield _format_sse("order_update", {"order": result["order"]})
                             # Sync empty cart back to UI immediately
                             with get_session_factory()() as db:
@@ -383,9 +403,42 @@ async def run_genie_turn_sse(
                 final_text = (
                     "I completed the checks above. Please let me know how you'd like to proceed."
                 )
+    except LLMServiceBusyError:
+        if placed_order_this_turn is not None:
+            # Order already succeeded before the post-order summary LLM call hit 429.
+            # Never emit a Retry prompt that could confuse the user into repeating an order.
+            final_text = (
+                f"Your order {placed_order_this_turn['id']} has been placed "
+                f"(₹{placed_order_this_turn['total_rupees']}, "
+                f"ETA {placed_order_this_turn['eta_minutes']} min)."
+            )
+        else:
+            yield _format_sse(
+                "error",
+                {
+                    "code": "AI_SERVICE_BUSY",
+                    "retryable": True,
+                    "message": "The AI service is busy. Please try again shortly",
+                },
+            )
+            return
     except Exception as exc:  # noqa: BLE001
-        yield _format_sse("error", {"message": f"Genie error: {exc}"})
-        return
+        if placed_order_this_turn is not None:
+            final_text = (
+                f"Your order {placed_order_this_turn['id']} has been placed "
+                f"(₹{placed_order_this_turn['total_rupees']}, "
+                f"ETA {placed_order_this_turn['eta_minutes']} min)."
+            )
+        else:
+            yield _format_sse(
+                "error",
+                {
+                    "code": "GENIE_ERROR",
+                    "retryable": True,
+                    "message": f"Genie error: {exc}",
+                },
+            )
+            return
 
     # Stream final assistant text in readable chunks for responsive UI rendering.
     chunk_size = 24

@@ -260,27 +260,40 @@ export interface StreamCallbacks {
     pending_budget_override_needed: boolean;
     metrics: ChatMessage["metrics"];
   }) => void;
-  onError: (msg: string) => void;
+  onError: (msg: string, retryable?: boolean) => void;
 }
 
 async function consumeChatSSE(
   url: string,
-  content: string,
+  body: Record<string, unknown>,
   callbacks: StreamCallbacks
 ): Promise<void> {
   const token = getStoredToken();
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ content }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    callbacks.onError("The AI service is busy. Please try again shortly", true);
+    return;
+  }
 
   if (!res.ok || !res.body) {
-    const errText = await res.text().catch(() => "Stream request failed");
-    callbacks.onError(errText);
+    const errText = await res
+      .text()
+      .catch(() => "The AI service is busy. Please try again shortly");
+    callbacks.onError(
+      res.status === 429 || res.status >= 500
+        ? "The AI service is busy. Please try again shortly"
+        : errText,
+      true
+    );
     return;
   }
 
@@ -288,39 +301,66 @@ async function consumeChatSSE(
   const decoder = new TextDecoder();
   let buffer = "";
   let currentEvent = "";
+  let receivedTerminal = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
 
-    for (const rawLine of lines) {
-      const line = rawLine.trimEnd();
-      if (line.startsWith("event: ")) {
-        currentEvent = line.slice(7).trim();
-      } else if (line.startsWith("data: ")) {
-        const rawJson = line.slice(6);
-        try {
-          const parsed = JSON.parse(rawJson);
-          if (currentEvent === "user_message") callbacks.onUserMessage?.(parsed);
-          else if (currentEvent === "edit_notice")
-            callbacks.onEditNotice?.(parsed);
-          else if (currentEvent === "tool_call") callbacks.onToolCall(parsed);
-          else if (currentEvent === "tool_result") callbacks.onToolResult(parsed);
-          else if (currentEvent === "cart_update" && parsed.cart)
-            callbacks.onCartUpdate(parsed.cart);
-          else if (currentEvent === "order_update" && parsed.order)
-            callbacks.onOrderUpdate(parsed.order);
-          else if (currentEvent === "token") callbacks.onToken(parsed.text || "");
-          else if (currentEvent === "done") callbacks.onDone(parsed);
-          else if (currentEvent === "error")
-            callbacks.onError(parsed.message || "Unknown streaming error");
-        } catch {
-          // Ignore malformed partial JSON lines
+      for (const rawLine of lines) {
+        const line = rawLine.trimEnd();
+        if (line.startsWith("event: ")) {
+          currentEvent = line.slice(7).trim();
+        } else if (line.startsWith("data: ")) {
+          const rawJson = line.slice(6);
+          try {
+            const parsed = JSON.parse(rawJson);
+            if (currentEvent === "user_message")
+              callbacks.onUserMessage?.(parsed);
+            else if (currentEvent === "edit_notice")
+              callbacks.onEditNotice?.(parsed);
+            else if (currentEvent === "tool_call") callbacks.onToolCall(parsed);
+            else if (currentEvent === "tool_result")
+              callbacks.onToolResult(parsed);
+            else if (currentEvent === "cart_update" && parsed.cart)
+              callbacks.onCartUpdate(parsed.cart);
+            else if (currentEvent === "order_update" && parsed.order)
+              callbacks.onOrderUpdate(parsed.order);
+            else if (currentEvent === "token")
+              callbacks.onToken(parsed.text || "");
+            else if (currentEvent === "done") {
+              receivedTerminal = true;
+              callbacks.onDone(parsed);
+            } else if (currentEvent === "error") {
+              receivedTerminal = true;
+              callbacks.onError(
+                parsed.message ||
+                  "The AI service is busy. Please try again shortly",
+                parsed.retryable !== false
+              );
+            }
+          } catch {
+            // Ignore malformed partial JSON lines
+          }
         }
       }
+    }
+    if (!receivedTerminal) {
+      callbacks.onError(
+        "The AI service is busy. Please try again shortly",
+        true
+      );
+    }
+  } catch {
+    if (!receivedTerminal) {
+      callbacks.onError(
+        "The AI service is busy. Please try again shortly",
+        true
+      );
     }
   }
 }
@@ -328,11 +368,12 @@ async function consumeChatSSE(
 export async function sendChatMessageStream(
   sessionId: string,
   content: string,
-  callbacks: StreamCallbacks
+  callbacks: StreamCallbacks,
+  isRetry = false
 ): Promise<void> {
   return consumeChatSSE(
     `${API_BASE_URL}/api/chat/sessions/${sessionId}/messages`,
-    content,
+    { content, is_retry: isRetry },
     callbacks
   );
 }
@@ -345,7 +386,7 @@ export async function editChatMessageStream(
 ): Promise<void> {
   return consumeChatSSE(
     `${API_BASE_URL}/api/chat/sessions/${sessionId}/messages/${messageId}/edit`,
-    content,
+    { content },
     callbacks
   );
 }

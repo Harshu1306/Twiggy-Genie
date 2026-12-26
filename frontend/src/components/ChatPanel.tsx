@@ -7,6 +7,7 @@ import {
   Info,
   Loader2,
   Pencil,
+  RotateCcw,
   Send,
   Sparkles,
   X,
@@ -26,6 +27,7 @@ interface ChatPanelProps {
   onDismissEditNotice?: () => void;
   onSend: (text: string) => void;
   onEditMessage: (messageId: string, newText: string) => void;
+  onRetryMessage?: (failedAssistantId: string, promptText: string) => void;
   onOrderChanged: (order: OrderSummary) => void;
 }
 
@@ -45,6 +47,7 @@ export function ChatPanel({
   onDismissEditNotice,
   onSend,
   onEditMessage,
+  onRetryMessage,
   onOrderChanged,
 }: ChatPanelProps) {
   const [input, setInput] = useState("");
@@ -248,6 +251,8 @@ export function ChatPanel({
                     className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed sm:max-w-[85%] ${
                       isUser
                         ? "bg-slate-900 text-white"
+                        : msg.error
+                        ? "border border-amber-300 bg-amber-50/80 text-amber-950 shadow-xs"
                         : "border border-slate-200 bg-white text-slate-800 shadow-xs"
                     }`}
                   >
@@ -256,6 +261,26 @@ export function ChatPanel({
                     )}
 
                     <div className="whitespace-pre-wrap">{msg.content}</div>
+
+                    {!isUser &&
+                      msg.error &&
+                      msg.retryable &&
+                      msg.retryPrompt &&
+                      onRetryMessage && (
+                        <div className="mt-2.5 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={streaming}
+                            onClick={() =>
+                              onRetryMessage(msg.id, msg.retryPrompt!)
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-orange-700 focus:outline-none focus:ring-2 focus:ring-orange-500 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            Retry
+                          </button>
+                        </div>
+                      )}
 
                     {suggestedDishes.length > 0 && (
                       <div className="mt-3 space-y-1.5">

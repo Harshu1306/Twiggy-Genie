@@ -123,7 +123,8 @@ export default function HomePage() {
 
   function buildStreamCallbacks(
     tempUserMsgId: string,
-    assistantMsgId: string
+    assistantMsgId: string,
+    promptText: string
   ): StreamCallbacks {
     return {
       onUserMessage(payload) {
@@ -220,6 +221,9 @@ export default function HomePage() {
                   id: payload.message_id || m.id,
                   content: payload.content || m.content,
                   tool_calls: payload.tool_calls || m.tool_calls,
+                  error: false,
+                  retryable: false,
+                  retryPrompt: undefined,
                   metrics: payload.metrics,
                 }
               : m
@@ -227,11 +231,17 @@ export default function HomePage() {
         );
         setStreaming(false);
       },
-      onError(errMsg) {
+      onError(errMsg, retryable = true) {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantMsgId
-              ? { ...m, content: `Error: ${errMsg}` }
+              ? {
+                  ...m,
+                  content: errMsg,
+                  error: true,
+                  retryable: retryable && !m.order,
+                  retryPrompt: promptText,
+                }
               : m
           )
         );
@@ -253,11 +263,51 @@ export default function HomePage() {
     ]);
     setStreaming(true);
 
-    await sendChatMessageStream(
-      sessionId,
-      text,
-      buildStreamCallbacks(userMsgId, assistantMsgId)
+    try {
+      await sendChatMessageStream(
+        sessionId,
+        text,
+        buildStreamCallbacks(userMsgId, assistantMsgId, text),
+        false
+      );
+    } finally {
+      setStreaming(false);
+    }
+  }
+
+  async function handleRetryMessage(
+    failedAssistantId: string,
+    promptText: string
+  ) {
+    if (!sessionId || streaming) return;
+
+    const freshAssistantId = `a-retry-${Date.now()}`;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === failedAssistantId
+          ? {
+              id: freshAssistantId,
+              role: "assistant",
+              content: "",
+              tool_calls: [],
+              error: false,
+              retryable: false,
+            }
+          : m
+      )
     );
+    setStreaming(true);
+
+    try {
+      await sendChatMessageStream(
+        sessionId,
+        promptText,
+        buildStreamCallbacks("", freshAssistantId, promptText),
+        true
+      );
+    } finally {
+      setStreaming(false);
+    }
   }
 
   async function handleEditMessage(messageId: string, newText: string) {
@@ -290,12 +340,16 @@ export default function HomePage() {
     setPendingBudgetOverride(false);
     setStreaming(true);
 
-    await editChatMessageStream(
-      sessionId,
-      messageId,
-      newText,
-      buildStreamCallbacks(tempUserMsgId, assistantMsgId)
-    );
+    try {
+      await editChatMessageStream(
+        sessionId,
+        messageId,
+        newText,
+        buildStreamCallbacks(tempUserMsgId, assistantMsgId, newText)
+      );
+    } finally {
+      setStreaming(false);
+    }
   }
 
   function handlePreferencesSaved(updated: ProfileUpdateResponse) {
@@ -399,6 +453,7 @@ export default function HomePage() {
             onDismissEditNotice={() => setEditNotice(null)}
             onSend={handleSend}
             onEditMessage={handleEditMessage}
+            onRetryMessage={handleRetryMessage}
             onOrderChanged={handleOrderChanged}
           />
         </section>

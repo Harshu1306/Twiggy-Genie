@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -12,37 +14,88 @@ import httpx
 from app.config import Settings, get_settings
 
 
+class LLMServiceBusyError(RuntimeError):
+    """Raised when the LLM provider is rate-limited (429), overloaded, or timed out."""
+
+
+def _parse_retry_delay_seconds(resp: httpx.Response) -> float | None:
+    """Extract server-requested retry delay from Retry-After header or Gemini JSON body."""
+    header = resp.headers.get("retry-after")
+    if header:
+        cleaned = header.strip()
+        try:
+            return max(0.0, float(cleaned))
+        except ValueError:
+            pass
+
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            details = err.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and isinstance(item.get("retryDelay"), str):
+                        m = re.match(r"^\s*(\d+(?:\.\d+)?)s\s*$", item["retryDelay"])
+                        if m:
+                            return max(0.0, float(m.group(1)))
+            msg = err.get("message")
+            if isinstance(msg, str):
+                m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
+                if m:
+                    return max(0.0, float(m.group(1)))
+    return None
+
+
 async def _post_with_retry(
     url: str,
     *,
     json_body: dict[str, Any],
     headers: dict[str, str] | None = None,
-    max_attempts: int = 6,
+    max_retries: int = 2,
+    total_timeout_sec: float = 20.0,
 ) -> dict[str, Any]:
-    last_exc: Exception | None = None
-    for attempt in range(max_attempts):
+    """POST with at most `max_retries` retries, respecting server retry delay & total time limit."""
+    deadline = time.monotonic() + total_timeout_sec
+    total_attempts = 1 + max(0, max_retries)
+
+    for attempt in range(total_attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            raise LLMServiceBusyError("LLM request exceeded total retry time limit.")
+
+        per_req_timeout = min(15.0, remaining)
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with httpx.AsyncClient(timeout=per_req_timeout) as client:
                 resp = await client.post(url, headers=headers, json=json_body)
-                if resp.status_code in (429, 502, 503) and attempt + 1 < max_attempts:
-                    retry_after = resp.headers.get("retry-after")
-                    wait_sec = (
-                        float(retry_after)
-                        if retry_after and retry_after.replace(".", "", 1).isdigit()
-                        else (3.0 * (2**attempt))
-                    )
-                    await asyncio.sleep(min(wait_sec, 45.0))
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            if attempt < max_retries:
+                wait_sec = min(1.5 * (attempt + 1), max(0.0, deadline - time.monotonic() - 1.0))
+                if wait_sec > 0:
+                    await asyncio.sleep(wait_sec)
                     continue
-                resp.raise_for_status()
-                return dict(resp.json())
-        except httpx.HTTPError as exc:
-            last_exc = exc
-            if attempt + 1 < max_attempts:
-                await asyncio.sleep(min(3.0 * (2**attempt), 30.0))
-                continue
-            raise
-    assert last_exc is not None
-    raise last_exc
+            raise LLMServiceBusyError(f"LLM transport busy/timeout: {exc}") from exc
+
+        if resp.status_code in (429, 502, 503, 504):
+            if attempt < max_retries:
+                server_delay = _parse_retry_delay_seconds(resp)
+                wait_sec = server_delay if server_delay is not None else 1.5 * (attempt + 1)
+                remaining_after = deadline - time.monotonic()
+                # Respect server retry delay ONLY if it fits within our total time budget.
+                if wait_sec <= max(0.0, remaining_after - 1.0):
+                    if wait_sec > 0:
+                        await asyncio.sleep(wait_sec)
+                    continue
+            raise LLMServiceBusyError(f"LLM service returned HTTP {resp.status_code}.")
+
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    raise LLMServiceBusyError("LLM service is busy after retries.")
 
 # Approximate USD per 1M tokens for cost reporting in evals/metrics.
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
@@ -370,6 +423,36 @@ class GroqProvider(LLMProvider):
         )
 
 
+class FallbackLLMProvider(LLMProvider):
+    """Calls primary provider; falls back to secondary provider when primary is busy/429."""
+
+    def __init__(self, primary: LLMProvider, fallback: LLMProvider | None = None) -> None:
+        self.primary = primary
+        self.fallback = fallback
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> LLMResponse:
+        try:
+            return await self.primary.complete(
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+            )
+        except LLMServiceBusyError:
+            if self.fallback is None:
+                raise
+            return await self.fallback.complete(
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+            )
+
+
 _provider_override: LLMProvider | None = None
 
 
@@ -385,5 +468,25 @@ def get_llm_provider(settings: Settings | None = None) -> LLMProvider:
     cfg = settings or get_settings()
     provider_name = cfg.llm_provider.strip().lower()
     if provider_name == "groq":
+        primary: LLMProvider = GroqProvider(api_key=cfg.groq_api_key, model=cfg.groq_model)
+        fallback: LLMProvider | None = (
+            GeminiProvider(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+            if cfg.gemini_api_key
+            else None
+        )
+        return FallbackLLMProvider(primary=primary, fallback=fallback) if fallback else primary
+
+    # Default: Gemini primary, automatic fallback to Groq when GROQ_API_KEY is configured.
+    if cfg.gemini_api_key:
+        primary = GeminiProvider(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+        fallback = (
+            GroqProvider(api_key=cfg.groq_api_key, model=cfg.groq_model)
+            if cfg.groq_api_key
+            else None
+        )
+        return FallbackLLMProvider(primary=primary, fallback=fallback) if fallback else primary
+
+    if cfg.groq_api_key:
         return GroqProvider(api_key=cfg.groq_api_key, model=cfg.groq_model)
+
     return GeminiProvider(api_key=cfg.gemini_api_key, model=cfg.gemini_model)

@@ -135,6 +135,9 @@ export interface ChatMessage {
   content: string;
   tool_calls?: ToolTraceItem[];
   order?: OrderSummary | null;
+  error?: boolean;
+  retryable?: boolean;
+  retryPrompt?: string;
   metrics?: {
     tool_call_count: number;
     latency_ms: number;
