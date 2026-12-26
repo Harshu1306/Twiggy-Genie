@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.models import Cart, CartItem, Dish, Restaurant, User, utcnow
+from app.schemas.commerce import CartEditMode, CartItemOut, CartSummary
+from app.services.errors import ServiceError
+from app.services.geo import cart_eta_minutes, dish_eta_minutes, travel_minutes
+from app.services.guardrails import (
+    apply_cart_restrictions,
+    assert_dish_safe,
+    assert_restaurant_open,
+)
+
+
+def get_or_create_cart(session: Session, user: User) -> Cart:
+    cart = session.scalar(
+        select(Cart).options(selectinload(Cart.items)).where(Cart.user_id == user.id)
+    )
+    if cart is None:
+        cart = Cart(
+            user_id=user.id,
+            restaurant_id=None,
+            restricted_diet=None,
+            restricted_allergens=[],
+            restricted_max_budget=None,
+            cart_version=1,
+        )
+        session.add(cart)
+        session.flush()
+    return cart
+
+
+def build_cart_summary(
+    session: Session,
+    user: User,
+    cart: Cart,
+    effective_diet: str,
+    effective_allergens: list[str],
+    effective_max_budget: int | None,
+) -> CartSummary:
+    items = list(session.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all())
+    if not items:
+        return CartSummary(
+            restaurant_id=None,
+            restaurant_name=None,
+            restaurant_is_open=None,
+            items=[],
+            subtotal_rupees=0,
+            delivery_fee_rupees=0,
+            tax_rupees=0,
+            total_rupees=0,
+            estimated_eta_minutes=None,
+            effective_diet=effective_diet,  # type: ignore[arg-type]
+            effective_allergens=effective_allergens,
+            effective_max_budget=effective_max_budget,
+            cart_version=cart.cart_version,
+        )
+
+    dish_ids = [item.dish_id for item in items]
+    dishes_map = {
+        d.id: d for d in session.scalars(select(Dish).where(Dish.id.in_(dish_ids))).all()
+    }
+    restaurant = session.get(Restaurant, cart.restaurant_id) if cart.restaurant_id else None
+    t_mins = (
+        travel_minutes(user.lat, user.lng, restaurant.lat, restaurant.lng)
+        if restaurant is not None
+        else 0.0
+    )
+
+    out_items: list[CartItemOut] = []
+    subtotal = 0
+    prep_times: list[int] = []
+    for item in sorted(items, key=lambda ci: ci.dish_id):
+        dish = dishes_map[item.dish_id]
+        line_total = dish.price * item.quantity
+        subtotal += line_total
+        prep_times.append(dish.prep_minutes)
+        out_items.append(
+            CartItemOut(
+                dish_id=dish.id,
+                dish_name=dish.name,
+                quantity=item.quantity,
+                unit_price=dish.price,
+                line_total=line_total,
+                veg_type=dish.veg_type,
+                jain_friendly=dish.jain_friendly,
+                spice_level=dish.spice_level,
+                allergens=dish.allergens,
+                prep_minutes=dish.prep_minutes,
+                estimated_eta_minutes=dish_eta_minutes(dish.prep_minutes, t_mins),
+            )
+        )
+
+    delivery_fee = 0
+    tax = 0
+    total = subtotal + delivery_fee + tax
+    eta = cart_eta_minutes(prep_times, t_mins) if restaurant is not None else None
+
+    return CartSummary(
+        restaurant_id=restaurant.id if restaurant else cart.restaurant_id,
+        restaurant_name=restaurant.name if restaurant else None,
+        restaurant_is_open=restaurant.is_open if restaurant else None,
+        items=out_items,
+        subtotal_rupees=subtotal,
+        delivery_fee_rupees=delivery_fee,
+        tax_rupees=tax,
+        total_rupees=total,
+        estimated_eta_minutes=eta,
+        effective_diet=effective_diet,  # type: ignore[arg-type]
+        effective_allergens=effective_allergens,
+        effective_max_budget=effective_max_budget,
+        cart_version=cart.cart_version,
+    )
+
+
+def add_to_cart(
+    session: Session,
+    user: User,
+    *,
+    dish_id: str,
+    quantity: int = 1,
+    mode: CartEditMode = "add",
+    replace_cart: bool = False,
+    diet_override: str | None = None,
+    extra_allergens: list[str] | None = None,
+    max_budget: int | None = None,
+) -> CartSummary:
+    cart = get_or_create_cart(session, user)
+    # Persist tightened chat restrictions on the cart FIRST so even a blocked dish
+    # retains any newly stated diet/allergen/budget constraint for later calls.
+    effective_diet, effective_allergens, effective_max_budget = apply_cart_restrictions(
+        cart,
+        user,
+        diet_override=diet_override,
+        extra_allergens=extra_allergens,
+        max_budget=max_budget,
+    )
+    cart.updated_at = utcnow()
+    session.commit()
+
+    clean_dish_id = dish_id.strip()
+    existing_items = list(session.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all())
+    existing_item = next((ci for ci in existing_items if ci.dish_id == clean_dish_id), None)
+
+    # Removal flow
+    if mode == "remove" or (mode == "set" and quantity == 0):
+        if existing_item is not None:
+            session.delete(existing_item)
+            session.flush()
+            remaining = list(
+                session.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all()
+            )
+            if not remaining:
+                cart.restaurant_id = None
+            cart.cart_version += 1
+            cart.updated_at = utcnow()
+            session.commit()
+        return build_cart_summary(
+            session, user, cart, effective_diet, effective_allergens, effective_max_budget
+        )
+
+    if quantity <= 0:
+        raise ServiceError(
+            "INVALID_QUANTITY",
+            "Quantity must be a positive integer when adding to cart.",
+            http_status=400,
+        )
+
+    dish = session.get(Dish, clean_dish_id)
+    if dish is None:
+        raise ServiceError("DISH_NOT_FOUND", f"Dish '{clean_dish_id}' not found.", http_status=404)
+
+    restaurant = session.get(Restaurant, dish.restaurant_id)
+    if restaurant is None:
+        raise ServiceError(
+            "RESTAURANT_NOT_FOUND",
+            f"Restaurant '{dish.restaurant_id}' not found.",
+            http_status=404,
+        )
+
+    # Enforce closed-restaurant and dish safety guardrails BEFORE mutating cart items.
+    assert_restaurant_open(restaurant)
+    assert_dish_safe(dish, effective_diet, effective_allergens)
+
+    # Single restaurant per cart check.
+    if existing_items and cart.restaurant_id and cart.restaurant_id != dish.restaurant_id:
+        if replace_cart:
+            for ci in existing_items:
+                session.delete(ci)
+            session.flush()
+            existing_item = None
+            cart.restaurant_id = dish.restaurant_id
+        else:
+            raise ServiceError(
+                "CART_RESTAURANT_CONFLICT",
+                f"Your cart already has items from restaurant '{cart.restaurant_id}'. "
+                f"Clear your cart or pass replace_cart=True to switch to '{dish.restaurant_id}'.",
+                http_status=409,
+            )
+
+    if cart.restaurant_id is None:
+        cart.restaurant_id = dish.restaurant_id
+
+    if existing_item is not None:
+        if mode == "add":
+            existing_item.quantity += quantity
+        else:
+            existing_item.quantity = quantity
+    else:
+        session.add(CartItem(cart_id=cart.id, dish_id=dish.id, quantity=quantity))
+
+    cart.cart_version += 1
+    cart.updated_at = utcnow()
+    session.commit()
+
+    return build_cart_summary(
+        session, user, cart, effective_diet, effective_allergens, effective_max_budget
+    )
+
+
+def view_cart(
+    session: Session,
+    user: User,
+    *,
+    diet_override: str | None = None,
+    extra_allergens: list[str] | None = None,
+    max_budget: int | None = None,
+) -> CartSummary:
+    cart = get_or_create_cart(session, user)
+    effective_diet, effective_allergens, effective_max_budget = apply_cart_restrictions(
+        cart,
+        user,
+        diet_override=diet_override,
+        extra_allergens=extra_allergens,
+        max_budget=max_budget,
+    )
+    session.commit()
+    return build_cart_summary(
+        session, user, cart, effective_diet, effective_allergens, effective_max_budget
+    )
+
+
+def clear_cart(session: Session, user: User) -> CartSummary:
+    """Clear all items AND reset persisted chat restrictions on the cart."""
+    cart = get_or_create_cart(session, user)
+    for ci in list(session.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all()):
+        session.delete(ci)
+    cart.restaurant_id = None
+    cart.restricted_diet = None
+    cart.restricted_allergens = []
+    cart.restricted_max_budget = None
+    cart.cart_version += 1
+    cart.updated_at = utcnow()
+    session.commit()
+    return build_cart_summary(
+        session,
+        user,
+        cart,
+        effective_diet=user.diet,
+        effective_allergens=list(user.allergens or []),
+        effective_max_budget=None,
+    )
