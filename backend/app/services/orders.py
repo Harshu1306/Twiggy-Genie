@@ -31,6 +31,7 @@ from app.services.geo import cart_eta_minutes, travel_minutes
 from app.services.guardrails import (
     apply_cart_restrictions,
     assert_dish_safe,
+    assert_restaurant_in_user_city,
     assert_restaurant_open,
     compute_cart_hash,
 )
@@ -74,6 +75,7 @@ def _load_and_validate_cart_for_order(
             http_status=404,
         )
     assert_restaurant_open(restaurant)
+    assert_restaurant_in_user_city(restaurant, user)
 
     dishes_map = {
         d.id: d

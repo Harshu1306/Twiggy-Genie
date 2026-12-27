@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from app.models import Cart, Dish, Restaurant, User
 from app.schemas.auth import DietType
 from app.services.errors import ServiceError
+from app.services.geo import normalize_city
 
 DIET_RANK: dict[str, int] = {
     "nonveg": 0,
@@ -88,6 +89,13 @@ def canonicalize_allergens(allergens: Iterable[str] | None) -> list[str]:
         return []
     result = {canonicalize_allergen(a) for a in allergens if a and a.strip()}
     return sorted(result)
+
+
+def find_unsupported_allergens(allergens: Iterable[str] | None) -> list[str]:
+    """Return sorted canonical allergens not tracked in DATASET_ALLERGENS."""
+    if not allergens:
+        return []
+    return sorted(a for a in canonicalize_allergens(allergens) if a not in DATASET_ALLERGENS)
 
 
 def split_freeform_terms(raw_text: str | None) -> list[str]:
@@ -282,6 +290,21 @@ def check_dish_safety(
             )
         )
 
+    unsupported_allergens = sorted(a for a in user_allergens if a not in DATASET_ALLERGENS)
+    if unsupported_allergens:
+        supported = ", ".join(sorted(DATASET_ALLERGENS))
+        violations.append(
+            (
+                "UNSUPPORTED_ALLERGEN",
+                (
+                    f"Cannot verify safety of dish '{dish.name}' ({dish.id}) for untracked "
+                    f"allergen(s): {', '.join(unsupported_allergens)}. Unknown allergen "
+                    f"information does not prove safety; our menu dataset only tracks: "
+                    f"{supported}."
+                ),
+            )
+        )
+
     # 3. Diet check (Jain includes every Veg check, including blocking egg).
     diet = effective_diet.strip().lower()
     if diet == "veg":
@@ -362,6 +385,24 @@ def assert_restaurant_open(restaurant: Restaurant) -> None:
         )
 
 
+def assert_restaurant_in_user_city(restaurant: Restaurant, user: User) -> None:
+    rest_city = normalize_city(restaurant.city)
+    user_city = normalize_city(user.city)
+    if rest_city.lower() != user_city.lower():
+        raise ServiceError(
+            "CROSS_CITY_ORDER_NOT_ALLOWED",
+            (
+                f"Restaurant '{restaurant.name}' ({restaurant.id}) is in {restaurant.city}, "
+                f"outside your delivery city ({user.city}). Cross-city orders are not allowed."
+            ),
+            http_status=422,
+            extra={
+                "restaurant_city": restaurant.city,
+                "user_city": user.city,
+            },
+        )
+
+
 def compute_cart_hash(
     user: User,
     cart: Cart,
@@ -371,10 +412,11 @@ def compute_cart_hash(
     effective_allergens: list[str],
     effective_max_budget: int | None,
 ) -> str:
-    """Deterministic SHA-256 fingerprint binding a confirmation to exact cart, total, and profile."""
+    """Deterministic SHA-256 fingerprint binding a confirmation to exact cart, version, total, and profile."""
     payload = {
         "user_id": str(user.id),
         "profile_version": user.profile_version,
+        "cart_version": cart.cart_version,
         "restaurant_id": cart.restaurant_id,
         "items": sorted(items_with_dishes, key=lambda x: x[0]),
         "total_rupees": total_rupees,

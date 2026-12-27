@@ -4,38 +4,50 @@ import re
 from dataclasses import dataclass
 
 from app.schemas.auth import DietType
-from app.services.guardrails import canonicalize_allergens, tighten_diet
+from app.services.guardrails import (
+    DATASET_ALLERGENS,
+    canonicalize_allergen,
+    canonicalize_allergens,
+    find_unsupported_allergens,
+    tighten_diet,
+)
 from app.services.meals import detect_requested_meal_category, extract_requested_dish_keyword
 
-# Phrases that indicate an unambiguous affirmative confirmation from the user (English + Hinglish).
+# Phrases that indicate an unambiguous affirmative order confirmation (English + Hinglish).
+# Patterns are anchored to the full utterance so info-seeking messages like
+# "yes, show me the menu", "confirm the price", or "yes, tell me the ETA" never confirm.
+_POLITE_SUFFIX = r"(?:\s*[,]?\s*(?:please|pls|plz|thanks|thank\s+you|now|again|ji))*"
+_AFFIRM_LEAD = (
+    r"(?:yes|yeah|yep|yup|haan(?:\s*ji)?|haanji|han(?:\s*ji)?|hanji|ha|"
+    r"ji\s+haan|bilkul|pakka|theek\s+hai|thik\s+hai)"
+)
+_ORDER_ACTION = (
+    r"(?:"
+    r"yes|yeah|yep|yup|haan(?:\s*ji)?|haanji|bilkul|pakka|"
+    r"confirmed|"
+    r"confirm(?:\s+(?:it|this|the\s+order|my\s+order|order))?|"
+    r"place(?:\s+(?:it|this|the\s+order|my\s+order|order))|"
+    r"order(?:\s+(?:it|this|kar\s*do|kardo|karo|bhej\s*do|bhejdo))|"
+    r"go\s+ahead(?:\s+(?:and\s+)?(?:place(?:\s+(?:it|this|the\s+order|my\s+order|order))?|"
+    r"order(?:\s+(?:it|this))?|confirm(?:\s+(?:it|this|the\s+order|my\s+order|order))?|proceed))?|"
+    r"proceed(?:\s+(?:to\s+order|with\s+(?:the\s+|my\s+)?order))?|"
+    r"do\s+it|"
+    r"(?:order\s+)?kar\s*do|kardo|bhej\s*do|bhejdo"
+    r")"
+)
+
 _AFFIRMATIVE_PATTERNS = (
-    r"^yes\b",
-    r"^yeah\b",
-    r"^yep\b",
-    r"^yup\b",
-    r"^haan\b",
-    r"^haan\s*ji\b",
-    r"^haanji\b",
-    r"^han\b",
-    r"^han\s*ji\b",
-    r"^hanji\b",
-    r"^ha\b",
-    r"^theek\s+hai\b",
-    r"^thik\s+hai\b",
-    r"^bilkul\b",
-    r"^pakka\b",
-    r"^kar\s*do\b",
-    r"^order\s+kar\s*do\b",
-    r"^bhej\s*do\b",
-    r"^ok\s*,?\s*(yes|confirm|place|go ahead|order|do it|kar\s*do)\b",
-    r"^okay\s*,?\s*(yes|confirm|place|go ahead|order|do it|kar\s*do)\b",
-    r"^sure\s*,?\s*(yes|confirm|place|go ahead|order|do it)?$",
-    r"^confirm\b",
-    r"^confirmed\b",
-    r"^go ahead\b",
-    r"^place\s+(it|the\s+order|my\s+order)\b",
-    r"^order\s+it\b",
-    r"^proceed\b",
+    rf"^{_AFFIRM_LEAD}{_POLITE_SUFFIX}[.!]*$",
+    rf"^{_AFFIRM_LEAD}(?:\s*[,!]\s*|\s+){_ORDER_ACTION}{_POLITE_SUFFIX}[.!]*$",
+    rf"^(?:ok|okay|sure)(?:\s*[,!]\s*|\s+){_ORDER_ACTION}{_POLITE_SUFFIX}[.!]*$",
+    rf"^sure{_POLITE_SUFFIX}[.!]*$",
+    rf"^(?:confirmed|confirm(?:\s+(?:it|this|the\s+order|my\s+order|order))?){_POLITE_SUFFIX}[.!]*$",
+    rf"^place\s+(?:it|this|the\s+order|my\s+order|order){_POLITE_SUFFIX}[.!]*$",
+    rf"^order\s+(?:it|this|kar\s*do|kardo|bhej\s*do|bhejdo){_POLITE_SUFFIX}[.!]*$",
+    rf"^(?:kar\s*do|kardo|bhej\s*do|bhejdo){_POLITE_SUFFIX}[.!]*$",
+    rf"^go\s+ahead(?:\s+(?:and\s+)?(?:place(?:\s+(?:it|this|the\s+order|my\s+order|order))?|"
+    rf"order(?:\s+(?:it|this))?|confirm(?:\s+(?:it|this|the\s+order|my\s+order|order))?|proceed))?{_POLITE_SUFFIX}[.!]*$",
+    rf"^proceed(?:\s+(?:to\s+order|with\s+(?:the\s+|my\s+)?order))?{_POLITE_SUFFIX}[.!]*$",
 )
 
 # Phrases that indicate an explicit rejection / cancellation of a pending preview (English + Hinglish).
@@ -55,7 +67,7 @@ _REJECTION_PATTERNS = (
     r"^don'?t\s+(?:order|place|confirm)\b",
 )
 
-# Any negation, question mark, or cart-modification intent disqualifies confirmation.
+# Any negation, question, info-request, or cart-modification intent disqualifies confirmation.
 _DISQUALIFIER_WORDS = (
     "no",
     "not",
@@ -95,6 +107,42 @@ _DISQUALIFIER_WORDS = (
     "but",
     "however",
     "except",
+    "menu",
+    "price",
+    "cost",
+    "total",
+    "eta",
+    "time",
+    "show",
+    "tell",
+    "check",
+    "see",
+    "open",
+    "suggest",
+    "recommend",
+    "what",
+    "how",
+    "when",
+    "where",
+    "which",
+    "why",
+    "whether",
+    "if",
+    "allergen",
+    "allergens",
+    "spice",
+    "spicy",
+    "ingredients",
+    "address",
+    "cart",
+    "option",
+    "options",
+    "dish",
+    "dishes",
+    "restaurant",
+    "restaurants",
+    "override",
+    "budget",
 )
 
 _ALLERGEN_TRIGGERS: list[tuple[re.Pattern[str], str]] = [
@@ -197,10 +245,138 @@ _HIGH_SPICE_RE = re.compile(
 )
 
 
+_UNTRACKED_ALLERGEN_DIRECT_RE = re.compile(
+    r"\b(?:no|without|avoid|allergic\s+to|allergy\s+to|allergies\s+to|free\s+of|bina)\s+"
+    r"(?:any\s+)?"
+    r"(sesame(?:\s+seeds?)?|til|mustard(?:\s+seeds?)?|sarson|celery|lupin|"
+    r"molluscs?|mollusks?|sulfites?|sulphites?|fish|coconut|corn|maize|kiwi|"
+    r"avocado|strawberr(?:y|ies)|banana|latex|msg|fenugreek|methi|poppy\s+seeds?)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_ALLERGY_PHRASE_RE = re.compile(
+    r"\b(?:allergic\s+to|allergy\s+to|allergies\s+to)\s+"
+    r"([a-z][a-z\s,&/-]{1,40}?)"
+    r"(?=[.,;!?]|\s+\b(?:please|order|get|find|show|suggest|recommend|want|need|"
+    r"under|below|within|for|in|that|which|so|but|i\s+am|i'm|veg|jain|nonveg)\b|$)",
+    re.IGNORECASE,
+)
+
+_HAVE_ALLERGY_RE = re.compile(
+    r"\b(?:have|got)\s+(?:a\s+|an\s+)?(?:severe\s+|mild\s+)?([a-z][a-z-]{2,24})\s+allerg(?:y|ies)\b",
+    re.IGNORECASE,
+)
+
+_HYPHEN_FREE_RE = re.compile(r"\b([a-z]{3,20})-free\b", re.IGNORECASE)
+
+_NON_ALLERGEN_FREE_TERMS = frozenset(
+    {
+        "sugar",
+        "oil",
+        "fat",
+        "carb",
+        "calorie",
+        "spice",
+        "onion",
+        "garlic",
+        "meat",
+        "guilt",
+        "hassle",
+        "stress",
+        "worry",
+        "paneer",
+        "delivery",
+        "fee",
+        "cost",
+        "risk",
+        "error",
+        "bug",
+        "hands",
+        "smoke",
+        "alcohol",
+        "caffeine",
+        "sodium",
+        "salt",
+        "cholesterol",
+        "preservative",
+        "trans",
+        "zero",
+        "toll",
+        "duty",
+        "tax",
+        "rent",
+        "free",
+    }
+)
+
+_ALLERGEN_STOPWORDS = frozenset(
+    {
+        "any",
+        "all",
+        "the",
+        "my",
+        "a",
+        "an",
+        "severe",
+        "mild",
+        "food",
+        "foods",
+        "dish",
+        "dishes",
+        "items",
+        "ingredients",
+        "stuff",
+        "things",
+        "it",
+        "them",
+        "that",
+        "this",
+        "some",
+        "something",
+        "anything",
+    }
+)
+
+
+def _extract_additional_allergens(text: str) -> list[str]:
+    """Extract both known and untracked allergens stated in allergy/<x>-free/avoid phrases."""
+    candidates: list[str] = []
+
+    for m in _UNTRACKED_ALLERGEN_DIRECT_RE.finditer(text):
+        candidates.append(m.group(1))
+
+    for m in _EXPLICIT_ALLERGY_PHRASE_RE.finditer(text):
+        raw_chunk = m.group(1)
+        for part in re.split(r",|\band\b|\bor\b|&|/", raw_chunk, flags=re.IGNORECASE):
+            cleaned = part.strip(" .!?;:-").lower()
+            tokens = [tok for tok in cleaned.split() if tok not in _ALLERGEN_STOPWORDS]
+            if 1 <= len(tokens) <= 2:
+                candidates.append(" ".join(tokens))
+
+    for m in _HAVE_ALLERGY_RE.finditer(text):
+        term = m.group(1).strip().lower()
+        if term not in _ALLERGEN_STOPWORDS:
+            candidates.append(term)
+
+    for m in _HYPHEN_FREE_RE.finditer(text):
+        term = m.group(1).strip().lower()
+        if term not in _NON_ALLERGEN_FREE_TERMS and term not in _ALLERGEN_STOPWORDS:
+            candidates.append(term)
+
+    normalized: list[str] = []
+    for raw in candidates:
+        canon = canonicalize_allergen(raw)
+        if canon and canon not in _ALLERGEN_STOPWORDS:
+            if canon in DATASET_ALLERGENS or canon not in _NON_ALLERGEN_FREE_TERMS:
+                normalized.append(canon)
+    return normalized
+
+
 @dataclass(frozen=True)
 class ExtractedRestrictions:
     diet_override: DietType | None = None
     extra_allergens: list[str] = ()  # type: ignore[assignment]
+    unsupported_allergens: list[str] = ()  # type: ignore[assignment]
     max_budget: int | None = None
     spice_min: int | None = None
     spice_max: int | None = None
@@ -229,6 +405,10 @@ def extract_chat_restrictions(text: str) -> ExtractedRestrictions:
     for pattern, canonical in _ALLERGEN_TRIGGERS:
         if pattern.search(text):
             found_allergens.append(canonical)
+    found_allergens.extend(_extract_additional_allergens(text))
+
+    canonical_allergens = canonicalize_allergens(found_allergens)
+    unsupported_allergens = find_unsupported_allergens(canonical_allergens)
 
     budgets: list[int] = []
     for m in _BUDGET_PATTERN.finditer(text):
@@ -253,7 +433,8 @@ def extract_chat_restrictions(text: str) -> ExtractedRestrictions:
 
     return ExtractedRestrictions(
         diet_override=diet,
-        extra_allergens=canonicalize_allergens(found_allergens),
+        extra_allergens=canonical_allergens,
+        unsupported_allergens=unsupported_allergens,
         max_budget=max_budget,
         spice_min=spice_min,
         spice_max=spice_max,

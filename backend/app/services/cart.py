@@ -6,10 +6,11 @@ from sqlalchemy.orm import Session, selectinload
 from app.models import Cart, CartItem, Dish, OrderConfirmation, Restaurant, User, utcnow
 from app.schemas.commerce import CartEditMode, CartItemOut, CartSummary
 from app.services.errors import ServiceError
-from app.services.geo import cart_eta_minutes, dish_eta_minutes, travel_minutes
+from app.services.geo import cart_eta_minutes, dish_eta_minutes, normalize_city, travel_minutes
 from app.services.guardrails import (
     apply_cart_restrictions,
     assert_dish_safe,
+    assert_restaurant_in_user_city,
     assert_restaurant_open,
     check_dish_safety,
 )
@@ -187,25 +188,72 @@ def add_to_cart(
             http_status=404,
         )
 
-    # Enforce closed-restaurant and dish safety guardrails BEFORE mutating cart items.
+    # Enforce closed-restaurant, dish safety, and same-city guardrails BEFORE mutating cart items.
     assert_restaurant_open(restaurant)
     assert_dish_safe(dish, effective_diet, effective_allergens, disliked_foods=user.disliked_foods)
+    assert_restaurant_in_user_city(restaurant, user)
 
-    # Single restaurant per cart check.
-    if existing_items and cart.restaurant_id and cart.restaurant_id != dish.restaurant_id:
-        if replace_cart:
-            for ci in existing_items:
-                session.delete(ci)
-            session.flush()
-            existing_item = None
-            cart.restaurant_id = dish.restaurant_id
+    # Single restaurant per cart check (do not mutate cart before budget validation).
+    switching_restaurant = bool(
+        existing_items and cart.restaurant_id and cart.restaurant_id != dish.restaurant_id
+    )
+    if switching_restaurant and not replace_cart:
+        raise ServiceError(
+            "CART_RESTAURANT_CONFLICT",
+            f"Your cart already has items from restaurant '{cart.restaurant_id}'. "
+            f"Clear your cart or pass replace_cart=True to switch to '{dish.restaurant_id}'.",
+            http_status=409,
+        )
+
+    # Enforce explicit ordering max_budget BEFORE mutating cart items (including quantity updates).
+    # Profile default_budget semantics remain enforced at preview_order/place_order with override.
+    if effective_max_budget is not None:
+        if switching_restaurant:
+            projected_total = dish.price * quantity
         else:
-            raise ServiceError(
-                "CART_RESTAURANT_CONFLICT",
-                f"Your cart already has items from restaurant '{cart.restaurant_id}'. "
-                f"Clear your cart or pass replace_cart=True to switch to '{dish.restaurant_id}'.",
-                http_status=409,
+            existing_dish_ids = [ci.dish_id for ci in existing_items]
+            existing_dishes_map = (
+                {
+                    d.id: d
+                    for d in session.scalars(
+                        select(Dish).where(Dish.id.in_(existing_dish_ids))
+                    ).all()
+                }
+                if existing_dish_ids
+                else {}
             )
+            other_subtotal = sum(
+                existing_dishes_map[ci.dish_id].price * ci.quantity
+                for ci in existing_items
+                if ci.dish_id != dish.id and ci.dish_id in existing_dishes_map
+            )
+            if existing_item is not None and mode == "add":
+                projected_qty = existing_item.quantity + quantity
+            else:
+                projected_qty = quantity
+            projected_total = other_subtotal + dish.price * projected_qty
+
+        if projected_total > effective_max_budget:
+            raise ServiceError(
+                "BUDGET_EXCEEDED",
+                (
+                    f"Cart total ₹{projected_total} would exceed your explicit budget limit of "
+                    f"₹{effective_max_budget}."
+                ),
+                http_status=422,
+                extra={
+                    "total_rupees": projected_total,
+                    "max_budget": effective_max_budget,
+                    "exceeds_profile_budget": False,
+                },
+            )
+
+    if switching_restaurant:
+        for ci in existing_items:
+            session.delete(ci)
+        session.flush()
+        existing_item = None
+        cart.restaurant_id = dish.restaurant_id
 
     if cart.restaurant_id is None:
         cart.restaurant_id = dish.restaurant_id
@@ -321,7 +369,8 @@ def recheck_cart_after_profile_update(
     if items:
         restaurant = session.get(Restaurant, cart.restaurant_id) if cart.restaurant_id else None
         city_mismatch = (
-            restaurant is not None and restaurant.city.lower() != user.city.strip().lower()
+            restaurant is not None
+            and normalize_city(restaurant.city).lower() != normalize_city(user.city).lower()
         )
         closed_rest = restaurant is not None and not restaurant.is_open
 

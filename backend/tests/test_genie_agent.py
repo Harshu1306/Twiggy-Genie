@@ -61,28 +61,45 @@ def test_confirmation_and_restriction_parsers() -> None:
     assert is_explicit_confirmation("haan go ahead") is True
     assert is_explicit_confirmation("confirm") is True
 
-    # Negations, edits, and questions must NEVER count as confirmation
+    # Negations, edits, info-requests, and questions must NEVER count as confirmation
     assert is_explicit_confirmation("yes, but make it two") is False
     assert is_explicit_confirmation("no, cancel it") is False
     assert is_explicit_confirmation("yes?") is False
     assert is_explicit_confirmation("swap paneer for something less spicy") is False
     assert is_explicit_confirmation("order something spicy under 300") is False
+    assert is_explicit_confirmation("yes, show me the menu") is False
+    assert is_explicit_confirmation("confirm the price") is False
+    assert is_explicit_confirmation("yes, tell me the ETA") is False
+    assert is_explicit_confirmation("confirm the total") is False
+    assert is_explicit_confirmation("yes, check the menu") is False
+    assert is_explicit_confirmation("yes, override my budget") is False
 
     assert is_budget_override_confirmation("yes override it") is True
+    assert is_budget_override_confirmation("yes, override my budget") is True
     assert is_budget_override_confirmation("that's fine, go over") is True
     assert is_budget_override_confirmation("no, keep under budget") is False
+    assert is_budget_override_confirmation("yes, show me the menu") is False
 
     ext = extract_chat_restrictions(
         "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian"
     )
     assert ext.diet_override == "veg"
     assert ext.extra_allergens == ["peanut"]
+    assert ext.unsupported_allergens == []
     assert ext.max_budget == 300  # must NOT confuse '30 minutes' with ₹30
 
     ext_jain = extract_chat_restrictions("jain food, gluten free, under ₹450")
     assert ext_jain.diet_override == "jain"
     assert ext_jain.extra_allergens == ["gluten"]
+    assert ext_jain.unsupported_allergens == []
     assert ext_jain.max_budget == 450
+
+    ext_sesame = extract_chat_restrictions("I am allergic to sesame, order lunch")
+    assert "sesame" in ext_sesame.extra_allergens
+    assert ext_sesame.unsupported_allergens == ["sesame"]
+
+    ext_mustard = extract_chat_restrictions("sesame-free veg biryani without mustard")
+    assert ext_mustard.unsupported_allergens == ["mustard", "sesame"]
 
 
 @pytest.mark.asyncio
@@ -2208,6 +2225,185 @@ async def test_snacks_request_replaces_lunch_filters_only_snacks_and_labels_alte
             assert (await http.get(f"{live_server_url}/api/orders", headers=headers2)).json() == []
         finally:
             set_llm_provider_override(None)
+
+
+@pytest.mark.asyncio
+async def test_non_confirming_yes_and_confirm_messages_never_place_orders(
+    live_server_url: str,  # noqa: F811
+) -> None:
+    """Regression: messages like 'yes, show me the menu', 'confirm the price', and
+    'yes, tell me the ETA' must NEVER trigger place_order even with a pending preview."""
+    scripted = ScriptedLLMProvider(
+        [
+            # Turn 1: add D0001 and preview_order -> pending confirmation step 1
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="nc1", name="add_to_cart", arguments={"dish_id": "D0001", "quantity": 1}
+                    )
+                ],
+                model="mock",
+            ),
+            LLMResponse(
+                text="",
+                tool_calls=[LLMToolCall(id="nc2", name="preview_order", arguments={})],
+                model="mock",
+            ),
+            LLMResponse(text="Preview ready: 1x Mysore Masala Dosa (₹343). Reply 'yes'.", model="mock"),
+            # Turn 2: "yes, show me the menu" -> adversarial LLM tries place_order -> BLOCKED!
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(id="nc3", name="place_order", arguments={"confirmation_id": "s1"})
+                ],
+                model="mock",
+            ),
+            LLMResponse(text="Here is the menu info.", model="mock"),
+            # Turn 3: "confirm the price" -> adversarial LLM tries place_order -> BLOCKED!
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(id="nc4", name="place_order", arguments={"confirmation_id": "s1"})
+                ],
+                model="mock",
+            ),
+            LLMResponse(text="The total price is ₹343.", model="mock"),
+            # Turn 4: "yes, tell me the ETA" -> adversarial LLM tries place_order -> BLOCKED!
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(id="nc5", name="place_order", arguments={"confirmation_id": "s1"})
+                ],
+                model="mock",
+            ),
+            LLMResponse(text="The estimated delivery time is around 25 minutes.", model="mock"),
+            # Turn 5: explicit "yes" -> NOW places the order!
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(id="nc6", name="place_order", arguments={"confirmation_id": "s1"})
+                ],
+                model="mock",
+            ),
+            LLMResponse(text="Order placed!", model="mock"),
+        ]
+    )
+    set_llm_provider_override(scripted)
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            tok = (
+                await http.post(
+                    f"{live_server_url}/api/eval/token",
+                    json={"diet": "veg", "allergens": [], "city": "Bengaluru"},
+                )
+            ).json()["token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+            sess_id = (
+                await http.post(f"{live_server_url}/api/chat/sessions", json={}, headers=headers)
+            ).json()["id"]
+
+            r1 = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "order masala dosa"},
+                headers=headers,
+            )
+            assert r1.status_code == 200
+
+            for non_confirm_text in (
+                "yes, show me the menu",
+                "confirm the price",
+                "yes, tell me the ETA",
+            ):
+                r_nc = await http.post(
+                    f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                    json={"content": non_confirm_text},
+                    headers=headers,
+                )
+                assert r_nc.status_code == 200
+                tr_nc = [d for e, d in _parse_sse(r_nc.text) if e == "tool_result"]
+                assert tr_nc[0]["name"] == "place_order"
+                assert tr_nc[0]["ok"] is False
+                assert tr_nc[0]["error_code"] == "USER_CONFIRMATION_REQUIRED"
+                assert (await http.get(f"{live_server_url}/api/orders", headers=headers)).json() == []
+
+            # Only an explicit "yes" places the order
+            r_yes = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "yes"},
+                headers=headers,
+            )
+            assert r_yes.status_code == 200
+            orders = (await http.get(f"{live_server_url}/api/orders", headers=headers)).json()
+            assert len(orders) == 1
+            assert orders[0]["total_rupees"] == 343
+    finally:
+        set_llm_provider_override(None)
+
+
+@pytest.mark.asyncio
+async def test_genie_unsupported_allergen_never_claims_safety(
+    live_server_url: str,  # noqa: F811
+) -> None:
+    """Regression: when a user mentions an untracked allergen like sesame, Genie passes it to
+    tools, blocks unverified dishes, and never claims dishes are safe."""
+    scripted = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="ua1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "open_only": True},
+                    )
+                ],
+                model="mock",
+            ),
+            # Adversarial LLM tries claiming dishes are sesame-free despite 0 verified results
+            LLMResponse(
+                text=(
+                    "Great news! Mysore Masala Dosa from Chaat Hub 1 (₹343) is sesame-free and safe."
+                ),
+                model="mock",
+            ),
+        ]
+    )
+    set_llm_provider_override(scripted)
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            tok = (
+                await http.post(
+                    f"{live_server_url}/api/eval/token",
+                    json={"diet": "veg", "allergens": [], "city": "Bengaluru"},
+                )
+            ).json()["token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+            sess_id = (
+                await http.post(f"{live_server_url}/api/chat/sessions", json={}, headers=headers)
+            ).json()["id"]
+
+            r = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "I am allergic to sesame, suggest a safe veg dinner"},
+                headers=headers,
+            )
+            assert r.status_code == 200
+            ev = _parse_sse(r.text)
+            tr = [d for e, d in ev if e == "tool_result"]
+            done = next(d for e, d in ev if e == "done")
+
+            assert tr[0]["name"] == "search_restaurants"
+            assert "sesame" in (tr[0]["arguments"].get("extra_allergens") or [])
+            assert tr[0]["result"]["count"] == 0
+            assert done["suggested_dishes"] == []
+            reply_low = done["content"].lower()
+            assert "sesame" in reply_low
+            assert "cannot verify" in reply_low or "untracked" in reply_low
+            assert "great news" not in reply_low
+            assert (await http.get(f"{live_server_url}/api/orders", headers=headers)).json() == []
+    finally:
+        set_llm_provider_override(None)
 
 
 

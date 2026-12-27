@@ -14,7 +14,9 @@ from app.schemas.commerce import (
 from app.services.errors import ServiceError
 from app.services.geo import dish_eta_minutes, haversine_km, normalize_city, travel_minutes
 from app.services.guardrails import (
+    DATASET_ALLERGENS,
     check_dish_safety,
+    find_unsupported_allergens,
     get_effective_restrictions,
     tighten_diet,
 )
@@ -308,8 +310,19 @@ def search_restaurants(
     )
     capped = results[: max(1, min(limit, 50))]
 
+    unsupported_allergens = find_unsupported_allergens(effective_allergens)
+    unsupported_message: str | None = None
+    if unsupported_allergens:
+        supported = ", ".join(sorted(DATASET_ALLERGENS))
+        unsupported_message = (
+            f"Cannot verify safety for untracked allergen(s): {', '.join(unsupported_allergens)}. "
+            f"Unknown allergen information does not prove safety; our menu dataset only tracks: "
+            f"{supported}."
+        )
+
     return RestaurantSearchResponse(
         ok=True,
+        message=unsupported_message,
         city=target_city,
         effective_diet=effective_diet,
         effective_allergens=effective_allergens,
@@ -428,8 +441,19 @@ def get_menu(
         matching_dish_count=len(safe_prices),
     )
 
+    unsupported_allergens = find_unsupported_allergens(effective_allergens)
+    unsupported_message: str | None = None
+    if unsupported_allergens:
+        supported = ", ".join(sorted(DATASET_ALLERGENS))
+        unsupported_message = (
+            f"Cannot verify safety for untracked allergen(s): {', '.join(unsupported_allergens)}. "
+            f"Unknown allergen information does not prove safety; our menu dataset only tracks: "
+            f"{supported}."
+        )
+
     return MenuResponse(
         ok=True,
+        message=unsupported_message,
         restaurant=rest_out,
         effective_diet=effective_diet,
         effective_allergens=effective_allergens,

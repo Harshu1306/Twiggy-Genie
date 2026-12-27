@@ -127,9 +127,13 @@ def test_single_restaurant_cart_and_closed_restaurant_rejected(
     )
     assert r1.status_code == 200
 
-    # Adding dish from a different open restaurant rejected without replace_cart=True
+    # Adding dish from a different open restaurant in the same city rejected without replace_cart=True
     other_rest = db_session.scalar(
-        select(Restaurant).where(Restaurant.is_open.is_(True), Restaurant.id != "R001")
+        select(Restaurant).where(
+            Restaurant.is_open.is_(True),
+            Restaurant.city == "Bengaluru",
+            Restaurant.id != "R001",
+        )
     )
     assert other_rest is not None
     other_dish = db_session.scalar(select(Dish).where(Dish.restaurant_id == other_rest.id))
@@ -186,10 +190,12 @@ def test_sticky_cart_restrictions_persisted_and_cleared(
         .where(Restaurant.is_open.is_(True))
     )
     assert peanut_dish is not None
-    # Search explicitly for a restaurant that has both peanut and non-peanut dishes
+    # Search explicitly for a restaurant in Bengaluru that has both peanut and non-peanut dishes
     safe_dish = None
     bad_dish = None
-    for rest in db_session.scalars(select(Restaurant).where(Restaurant.is_open.is_(True))).all():
+    for rest in db_session.scalars(
+        select(Restaurant).where(Restaurant.is_open.is_(True), Restaurant.city == "Bengaluru")
+    ).all():
         dishes = list(db_session.scalars(select(Dish).where(Dish.restaurant_id == rest.id)).all())
         p_yes = [d for d in dishes if d.allergens and "peanut" in d.allergens]
         p_no = [d for d in dishes if d.allergens is not None and "peanut" not in d.allergens]

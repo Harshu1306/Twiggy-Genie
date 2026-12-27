@@ -220,14 +220,16 @@ def test_chat_budget_clears_on_clear_cart_remove_last_item_and_new_chat_keeping_
     assert tok_resp.status_code == 200
     headers = auth_headers(tok_resp.json()["token"])
 
-    # 1. Add D0001 (₹343) with chat budget ₹300 -> blocks preview_order (₹343 > ₹300)
+    # 1. Add D0001 (₹343), then tighten chat budget to ₹300 -> blocks preview_order (₹343 > ₹300)
     add1 = client.post(
         "/api/cart/items",
-        json={"dish_id": "D0001", "quantity": 1, "max_budget": 300},
+        json={"dish_id": "D0001", "quantity": 1},
         headers=headers,
     )
     assert add1.status_code == 200
-    assert add1.json()["cart"]["effective_max_budget"] == 300
+    tightened = client.get("/api/cart", params={"max_budget": 300}, headers=headers)
+    assert tightened.status_code == 200
+    assert tightened.json()["cart"]["effective_max_budget"] == 300
 
     pv_blocked = client.post(
         "/api/orders/preview",
@@ -250,11 +252,7 @@ def test_chat_budget_clears_on_clear_cart_remove_last_item_and_new_chat_keeping_
     assert pv_ok.status_code == 200
 
     # 3. Clearing the cart removes chat budget while keeping profile budget (₹500)!
-    client.post(
-        "/api/cart/items",
-        json={"dish_id": "D0001", "quantity": 1, "mode": "set", "max_budget": 250},
-        headers=headers,
-    )
+    client.get("/api/cart", params={"max_budget": 250}, headers=headers)
     assert client.get("/api/cart", headers=headers).json()["cart"]["effective_max_budget"] == 250
 
     cleared = client.delete("/api/cart", headers=headers)
@@ -263,12 +261,13 @@ def test_chat_budget_clears_on_clear_cart_remove_last_item_and_new_chat_keeping_
     assert client.get("/api/profile", headers=headers).json()["default_budget"] == 500
 
     # 4. Removing the last cart item also clears chat budget while keeping profile budget!
-    client.post(
+    add4 = client.post(
         "/api/cart/items",
-        json={"dish_id": "D0001", "quantity": 1, "max_budget": 280},
+        json={"dish_id": "D0001", "quantity": 1, "max_budget": 350},
         headers=headers,
     )
-    assert client.get("/api/cart", headers=headers).json()["cart"]["effective_max_budget"] == 280
+    assert add4.status_code == 200
+    assert client.get("/api/cart", headers=headers).json()["cart"]["effective_max_budget"] == 350
 
     removed = client.patch("/api/cart/items/D0001", json={"quantity": 0}, headers=headers)
     assert removed.status_code == 200

@@ -46,8 +46,10 @@ from app.models import (
 from app.services import cart as cart_service
 from app.services.geo import dish_eta_minutes, travel_minutes
 from app.services.guardrails import (
+    DATASET_ALLERGENS,
     canonicalize_allergens,
     check_dish_safety,
+    find_unsupported_allergens,
     get_effective_restrictions,
     tighten_diet,
     tighten_max_budget,
@@ -504,8 +506,9 @@ def _looks_like_dish_or_menu_claim(text: str) -> bool:
         signals += 1
     if signals >= 2:
         return True
-    # Single strong dish-card signature (price + food word or numbered dish with price)
-    if re.search(r"₹\s*\d", low) and re.search(r"[—–\-|,]", raw):
+    # Single strong dish-card signature (price + delimiter, ignoring thousands commas like ₹2,000)
+    raw_no_num_commas = re.sub(r"(?<=\d),(?=\d)", "", raw)
+    if re.search(r"₹\s*\d", low) and re.search(r"[—–\-|,]", raw_no_num_commas):
         return True
     return False
 
@@ -722,6 +725,16 @@ def _diagnose_no_snack_reason_in_db(
             extra_allergens=extracted.extra_allergens,
             max_budget=extracted.max_budget,
         )
+        unsupported_allergens = find_unsupported_allergens(eff_allergens)
+        if unsupported_allergens:
+            supported = ", ".join(sorted(DATASET_ALLERGENS))
+            return (
+                city,
+                (
+                    f"your untracked {', '.join(unsupported_allergens)} allergy "
+                    f"(our menu dataset only tracks {supported})"
+                ),
+            )
         budget_cap = tighten_max_budget(eff_max_budget, user.default_budget)
         stmt = (
             select(Restaurant)
@@ -749,15 +762,27 @@ def _diagnose_no_snack_reason_in_db(
                 violations = check_dish_safety(
                     dish, eff_diet, eff_allergens, disliked_foods=user.disliked_foods
                 )
-                for v in violations:
-                    v_low = v.lower()
-                    if "diet" in v_low or "jain" in v_low or "vegetarian" in v_low:
+                for code, msg in violations:
+                    v_low = f"{code} {msg}".lower()
+                    if (
+                        code == "DIET_VIOLATION"
+                        or "diet" in v_low
+                        or "jain" in v_low
+                        or "vegetarian" in v_low
+                    ):
                         diet_blocks += 1
-                    elif "allergen" in v_low:
+                    elif (
+                        code in ("ALLERGEN_VIOLATION", "ALLERGEN_DATA_MISSING", "UNSUPPORTED_ALLERGEN")
+                        or "allergen" in v_low
+                    ):
                         for alg in eff_allergens:
                             if alg in v_low:
                                 allergen_hits.add(alg)
-                    elif "disliked" in v_low or "don't recommend" in v_low:
+                    elif (
+                        code == "DISLIKED_FOOD_BLOCKED"
+                        or "disliked" in v_low
+                        or "don't recommend" in v_low
+                    ):
                         disliked_blocks += 1
                 if not violations:
                     if budget_cap is not None and dish.price > budget_cap:
@@ -858,8 +883,18 @@ def _reply_has_ungrounded_claims(
 
 
 def _build_grounded_no_match_reply(
-    city: str, requested_dish: str | None = None
+    city: str,
+    requested_dish: str | None = None,
+    unsupported_allergens: list[str] | None = None,
 ) -> str:
+    if unsupported_allergens:
+        supported = ", ".join(sorted(DATASET_ALLERGENS))
+        return (
+            f"I cannot verify safety for untracked allergen(s): {', '.join(unsupported_allergens)}. "
+            f"Unknown allergen information does not prove a dish is safe; our menu dataset only "
+            f"tracks {supported}, so I cannot recommend or order dishes as safe for those "
+            f"allergen(s)."
+        )
     target = f"safe {requested_dish}" if requested_dish else "safe open dishes"
     return (
         f"I couldn't find any {target} in {city} matching all of your current diet, "
@@ -1080,7 +1115,11 @@ def _match_dish_name_selection(
     return hits[0][1]
 
 
-def _resolve_suggested_options(history_rows: list[ChatMessage]) -> list[dict[str, Any]]:
+def _resolve_suggested_options(
+    history_rows: list[ChatMessage],
+    *,
+    preferred_budget: int | None = None,
+) -> list[dict[str, Any]]:
     """Map recent dish suggestions back to exact safe MCP dishes by dish_id."""
     assistant_indices = [idx for idx, r in enumerate(history_rows) if r.role == "assistant"][-2:]
     for idx in reversed(assistant_indices):
@@ -1100,6 +1139,7 @@ def _resolve_suggested_options(history_rows: list[ChatMessage]) -> list[dict[str
             assistant_text=msg.content,
             preferred_meal=prev_meal,
             requested_dish=prev_dish,
+            preferred_budget=preferred_budget,
             limit=3,
         )
         if built:
@@ -1254,6 +1294,56 @@ def _build_suggestions_reply_from_menus(
         )
     )
 
+    def _pick_diverse_candidates(
+        pool: list[tuple[MealCategory, dict[str, Any], dict[str, Any]]],
+        limit: int = 3,
+    ) -> list[tuple[MealCategory, dict[str, Any], dict[str, Any]]]:
+        """Select up to `limit` dishes preferring distinct restaurants, then distinct dish names."""
+        chosen: list[tuple[MealCategory, dict[str, Any], dict[str, Any]]] = []
+        seen_ids_local: set[str] = set()
+        seen_rests: set[str] = set()
+        seen_bases: set[str] = set()
+
+        # Pass 1: best matching dish per distinct restaurant so one restaurant's variants
+        # never crowd out other open restaurants with safe matching dishes.
+        for item in pool:
+            did = str(item[1].get("id") or "")
+            rid = str(item[2].get("id") or "")
+            if not did or did in seen_ids_local:
+                continue
+            if rid and rid in seen_rests:
+                continue
+            seen_ids_local.add(did)
+            if rid:
+                seen_rests.add(rid)
+            seen_bases.add(_base_dish_name(str(item[1].get("name") or "")))
+            chosen.append(item)
+            if len(chosen) >= limit:
+                return chosen
+
+        # Pass 2: distinct base dish names if fewer than `limit` distinct restaurants matched.
+        for item in pool:
+            did = str(item[1].get("id") or "")
+            base = _base_dish_name(str(item[1].get("name") or ""))
+            if not did or did in seen_ids_local or base in seen_bases:
+                continue
+            seen_ids_local.add(did)
+            seen_bases.add(base)
+            chosen.append(item)
+            if len(chosen) >= limit:
+                return chosen
+
+        # Pass 3: fill remaining slots with distinct dish IDs.
+        for item in pool:
+            did = str(item[1].get("id") or "")
+            if not did or did in seen_ids_local:
+                continue
+            seen_ids_local.add(did)
+            chosen.append(item)
+            if len(chosen) >= limit:
+                return chosen
+        return chosen
+
     header_line = "Here are safe options matching your request:"
     req_low = (requested_dish or "").strip().lower()
     if req_low:
@@ -1261,9 +1351,9 @@ def _build_suggestions_reply_from_menus(
             c for c in candidates if req_low in str(c[1].get("name") or "").lower()
         ]
         if exact_dish_matches:
-            picked = exact_dish_matches[:3]
+            picked = _pick_diverse_candidates(exact_dish_matches, limit=3)
         else:
-            picked = candidates[:3]
+            picked = _pick_diverse_candidates(candidates, limit=3)
             header_line = (
                 f"No safe {requested_dish} matched all your diet, allergy, budget, and ETA limits "
                 "across open restaurants in your city.\n\nAlternatives:"
@@ -1271,25 +1361,25 @@ def _build_suggestions_reply_from_menus(
     elif preferred_meal == "main_meal":
         mains = [c for c in candidates if c[0] == "main_meal"]
         if mains:
-            picked = mains[:3]
+            picked = _pick_diverse_candidates(mains, limit=3)
         else:
-            picked = candidates[:3]
+            picked = _pick_diverse_candidates(candidates, limit=3)
             header_line = (
                 "No safe main meal matched all your limits, so here are the closest snack options:"
             )
     elif preferred_meal == "snack":
         snacks = [c for c in candidates if c[0] == "snack"]
         if snacks:
-            picked = snacks[:3]
+            picked = _pick_diverse_candidates(snacks, limit=3)
             header_line = "Here are safe snack options matching your request:"
         else:
-            picked = candidates[:3]
+            picked = _pick_diverse_candidates(candidates, limit=3)
             header_line = (
                 "No safe snacks matched all your diet, allergy, budget, and ETA limits "
                 "across open restaurants in your city.\n\nAlternatives:"
             )
     else:
-        picked = candidates[:3]
+        picked = _pick_diverse_candidates(candidates, limit=3)
 
     lines: list[str] = [header_line]
 
@@ -1374,6 +1464,7 @@ def _build_system_prompt(
     requested_meal: MealCategory | None = None,
     requested_dish: str | None = None,
     recent_searched_restaurants: list[dict[str, Any]] | None = None,
+    unsupported_allergens: list[str] | None = None,
 ) -> str:
     pending_state = "none"
     if chat_session.pending_confirmation_id:
@@ -1468,6 +1559,17 @@ def _build_system_prompt(
             "restaurant IDs directly.\n"
         )
 
+    unsupported_allergen_note = ""
+    if unsupported_allergens:
+        supported = ", ".join(sorted(DATASET_ALLERGENS))
+        unsupported_allergen_note = (
+            f"\nUNSUPPORTED ALLERGEN NOTICE: The user has untracked allergen restriction(s): "
+            f"{', '.join(unsupported_allergens)}. Our menu dataset ONLY tracks {supported}. "
+            "Unknown or untracked allergen information NEVER proves safety. NEVER claim any dish "
+            "is safe or free from those untracked allergens; clearly inform the user that safety "
+            "cannot be verified for them.\n"
+        )
+
     return f"""You are Twiggy Genie, a safe and helpful AI food-ordering assistant for Twiggy.
 
 USER PROFILE (authoritative):
@@ -1480,7 +1582,7 @@ USER PROFILE (authoritative):
 - Default budget: {f"₹{user.default_budget}" if user.default_budget else "none"}
 
 CURRENT CART STATE:
-{json.dumps(_compact_cart_for_llm(cart_json))}{existing_cart_note}{meal_focus_note}{dish_focus_note}{recent_search_note}
+{json.dumps(_compact_cart_for_llm(cart_json))}{existing_cart_note}{meal_focus_note}{dish_focus_note}{recent_search_note}{unsupported_allergen_note}
 
 CONFIRMATION STATE: {pending_state}
 
@@ -1638,22 +1740,40 @@ async def run_genie_turn_sse(
                 content = content[:_MAX_OLDER_MSG_CHARS].rstrip() + "..."
             llm_messages.append({"role": row.role, "content": content})
 
-        suggested_options = _resolve_suggested_options(history_rows)
+        user_default_budget = user.default_budget
+        suggested_options = _resolve_suggested_options(
+            history_rows, preferred_budget=user_default_budget
+        )
         recent_searched_restaurants, recent_search_args = _resolve_recent_searched_restaurants(
             history_rows
         )
-        user_default_budget = user.default_budget
 
+        extracted = extract_chat_restrictions(user_text)
         requested_meal = detect_requested_meal_category(user_text)
         requested_dish = extract_requested_dish_keyword(user_text)
-        # A new explicit meal or dish request (e.g. "snacks" after "lunch") replaces
-        # earlier search context so previous lunch/meal restaurants are never reused.
-        if requested_meal is not None or requested_dish is not None:
+        # Keep prior suggested_options when the user is picking one of them by number or dish name
+        # (e.g. typing "Millet Khichdi" after Jain lunch suggestions). Only reset prior search/option
+        # context when starting a genuinely new meal or dish request (e.g. "snacks" after "lunch").
+        selecting_existing_option = bool(
+            suggested_options
+            and (
+                parse_option_index(user_text) is not None
+                or _match_dish_name_selection(user_text, suggested_options) is not None
+            )
+        )
+        if (requested_meal is not None or requested_dish is not None) and not selecting_existing_option:
             recent_searched_restaurants = []
             recent_search_args = {}
             if requested_meal is not None:
                 suggested_options = []
         cart_summary = cart_service.view_cart(db, user)
+        active_unsupported_allergens = find_unsupported_allergens(
+            [
+                *(user.allergens or []),
+                *(cart_summary.effective_allergens or []),
+                *(extracted.extra_allergens or []),
+            ]
+        )
         preferences_text = build_preference_summary(db, user)
         system_prompt = _build_system_prompt(
             user=user,
@@ -1663,6 +1783,7 @@ async def run_genie_turn_sse(
             requested_meal=requested_meal,
             requested_dish=requested_dish,
             recent_searched_restaurants=recent_searched_restaurants,
+            unsupported_allergens=active_unsupported_allergens,
         )
 
         pending_conf_id = chat_session.pending_confirmation_id
@@ -1671,7 +1792,6 @@ async def run_genie_turn_sse(
 
     yield _format_sse("user_message", {"id": user_msg_id, "content": user_text})
 
-    extracted = extract_chat_restrictions(user_text)
     budget_candidates = [
         b for b in (user_default_budget, extracted.max_budget) if b is not None and b > 0
     ]
@@ -1706,6 +1826,7 @@ async def run_genie_turn_sse(
     turn_key = (str(session_id), user_msg_id)
     preview_called_this_turn = False
     preview_succeeded_this_turn = False
+    step2_issued_this_turn = False
     searched_or_suggested_this_turn = False
     place_order_called_this_turn = False
     placed_order_this_turn: dict[str, Any] | None = None
@@ -1826,6 +1947,7 @@ async def run_genie_turn_sse(
                         ):
                             pending_conf_id = str(p_res["second_confirmation_id"])
                             pending_conf_step = 2
+                            step2_issued_this_turn = True
                             final_text = (
                                 "This order is above ₹2,000. Please reply 'yes' a second time "
                                 "to confirm and place it."
@@ -2114,7 +2236,21 @@ async def run_genie_turn_sse(
                                 "cancel_order",
                                 "view_cart",
                             )
-                            and t["ok"]
+                            and (
+                                t["ok"]
+                                or t["name"] in ("preview_order", "place_order", "track_order", "cancel_order", "view_cart")
+                                or t.get("error_code")
+                                in (
+                                    "BUDGET_EXCEEDED",
+                                    "ALLERGEN_VIOLATION",
+                                    "UNSUPPORTED_ALLERGEN",
+                                    "ALLERGEN_DATA_MISSING",
+                                    "DIET_VIOLATION",
+                                    "DISLIKED_FOOD_BLOCKED",
+                                    "RESTAURANT_CLOSED",
+                                    "CROSS_CITY_ORDER_NOT_ALLOWED",
+                                )
+                            )
                             for t in tool_trace
                         )
                         needs_code_search = (
@@ -2232,7 +2368,9 @@ async def run_genie_turn_sse(
                                     u_row = db.get(User, user_id)
                                     u_city = u_row.city if u_row is not None else "your city"
                                 final_text = _build_grounded_no_match_reply(
-                                    u_city, requested_dish=requested_dish
+                                    u_city,
+                                    requested_dish=requested_dish,
+                                    unsupported_allergens=active_unsupported_allergens,
                                 )
                             break
 
@@ -2583,6 +2721,7 @@ async def run_genie_turn_sse(
                             ):
                                 pending_conf_id = str(result["second_confirmation_id"])
                                 pending_conf_step = 2
+                                step2_issued_this_turn = True
 
                         elif (
                             tc.name in ("track_order", "cancel_order")
@@ -2664,6 +2803,38 @@ async def run_genie_turn_sse(
                 and not has_action_after_mcp
             ):
                 searched_or_suggested_this_turn = True
+                searched_full_city = any(
+                    t.get("name") == "search_restaurants"
+                    and t.get("ok")
+                    and not (t.get("arguments") or {}).get("query")
+                    and not (t.get("arguments") or {}).get("cuisine")
+                    and int((t.get("arguments") or {}).get("limit") or 10) >= 50
+                    for t in tool_trace
+                )
+                base_sr_args: dict[str, Any] = {"open_only": True, "limit": 50}
+                if effective_preferred_budget is not None:
+                    base_sr_args["max_dish_price"] = effective_preferred_budget
+                sr_args = _merge_restrictions_into_args(
+                    "search_restaurants", base_sr_args, extracted
+                )
+                if not searched_full_city:
+                    yield _format_sse(
+                        "tool_call", {"name": "search_restaurants", "arguments": sr_args}
+                    )
+                    t_sr = time.perf_counter()
+                    sr_res = await mcp.call_tool("search_restaurants", sr_args)
+                    sr_ms = round((time.perf_counter() - t_sr) * 1000.0, 1)
+                    sr_entry = {
+                        "name": "search_restaurants",
+                        "arguments": sr_args,
+                        "ok": bool(sr_res.get("ok", False)),
+                        "error_code": sr_res.get("error_code"),
+                        "duration_ms": sr_ms,
+                        "result": sr_res,
+                    }
+                    tool_trace.append(sr_entry)
+                    yield _format_sse("tool_result", sr_entry)
+
                 cur_verified = _recheck_suggested_dishes_in_db(
                     user_id,
                     _collect_safe_dishes_from_trace(tool_trace),
@@ -2677,95 +2848,49 @@ async def run_genie_turn_sse(
                 ]
 
                 if not cur_snacks:
-                    searched_full_city = any(
-                        t.get("name") == "search_restaurants"
-                        and t.get("ok")
-                        and not (t.get("arguments") or {}).get("query")
-                        and not (t.get("arguments") or {}).get("cuisine")
-                        and int((t.get("arguments") or {}).get("limit") or 10) >= 50
+                    fetched_menu_ids = {
+                        str((t.get("arguments") or {}).get("restaurant_id") or "")
                         for t in tool_trace
-                    )
-                    base_sr_args: dict[str, Any] = {"open_only": True, "limit": 50}
-                    if effective_preferred_budget is not None:
-                        base_sr_args["max_dish_price"] = effective_preferred_budget
-                    sr_args = _merge_restrictions_into_args(
-                        "search_restaurants", base_sr_args, extracted
-                    )
-                    if not searched_full_city:
+                        if t.get("name") == "get_menu" and t.get("ok")
+                    }
+                    snack_rest_ids = [
+                        rid
+                        for rid in _find_open_snack_restaurants_in_db(user_id, extracted)
+                        if rid not in fetched_menu_ids
+                    ]
+                    for rid in snack_rest_ids[:3]:
+                        m_args = _build_menu_call_args(
+                            rid, sr_args, extracted, user_default_budget
+                        )
                         yield _format_sse(
-                            "tool_call", {"name": "search_restaurants", "arguments": sr_args}
+                            "tool_call", {"name": "get_menu", "arguments": m_args}
                         )
-                        t_sr = time.perf_counter()
-                        sr_res = await mcp.call_tool("search_restaurants", sr_args)
-                        sr_ms = round((time.perf_counter() - t_sr) * 1000.0, 1)
-                        sr_entry = {
-                            "name": "search_restaurants",
-                            "arguments": sr_args,
-                            "ok": bool(sr_res.get("ok", False)),
-                            "error_code": sr_res.get("error_code"),
-                            "duration_ms": sr_ms,
-                            "result": sr_res,
+                        t_gm = time.perf_counter()
+                        m_res = await mcp.call_tool("get_menu", m_args)
+                        m_ms = round((time.perf_counter() - t_gm) * 1000.0, 1)
+                        m_entry = {
+                            "name": "get_menu",
+                            "arguments": m_args,
+                            "ok": bool(m_res.get("ok", False)),
+                            "error_code": m_res.get("error_code"),
+                            "duration_ms": m_ms,
+                            "result": m_res,
                         }
-                        tool_trace.append(sr_entry)
-                        yield _format_sse("tool_result", sr_entry)
+                        tool_trace.append(m_entry)
+                        yield _format_sse("tool_result", m_entry)
 
-                        cur_verified = _recheck_suggested_dishes_in_db(
-                            user_id,
-                            _collect_safe_dishes_from_trace(tool_trace),
-                            extracted,
-                            enforce_profile_budget=True,
-                        )
-                        cur_snacks = [
-                            d
-                            for d in cur_verified
-                            if classify_dish_meal_category(str(d["name"]), d.get("cuisine"))
-                            == "snack"
-                        ]
-
-                    if not cur_snacks:
-                        fetched_menu_ids = {
-                            str((t.get("arguments") or {}).get("restaurant_id") or "")
-                            for t in tool_trace
-                            if t.get("name") == "get_menu" and t.get("ok")
-                        }
-                        snack_rest_ids = [
-                            rid
-                            for rid in _find_open_snack_restaurants_in_db(user_id, extracted)
-                            if rid not in fetched_menu_ids
-                        ]
-                        for rid in snack_rest_ids[:3]:
-                            m_args = _build_menu_call_args(
-                                rid, sr_args, extracted, user_default_budget
-                            )
-                            yield _format_sse(
-                                "tool_call", {"name": "get_menu", "arguments": m_args}
-                            )
-                            t_gm = time.perf_counter()
-                            m_res = await mcp.call_tool("get_menu", m_args)
-                            m_ms = round((time.perf_counter() - t_gm) * 1000.0, 1)
-                            m_entry = {
-                                "name": "get_menu",
-                                "arguments": m_args,
-                                "ok": bool(m_res.get("ok", False)),
-                                "error_code": m_res.get("error_code"),
-                                "duration_ms": m_ms,
-                                "result": m_res,
-                            }
-                            tool_trace.append(m_entry)
-                            yield _format_sse("tool_result", m_entry)
-
-                        cur_verified = _recheck_suggested_dishes_in_db(
-                            user_id,
-                            _collect_safe_dishes_from_trace(tool_trace),
-                            extracted,
-                            enforce_profile_budget=True,
-                        )
-                        cur_snacks = [
-                            d
-                            for d in cur_verified
-                            if classify_dish_meal_category(str(d["name"]), d.get("cuisine"))
-                            == "snack"
-                        ]
+                    cur_verified = _recheck_suggested_dishes_in_db(
+                        user_id,
+                        _collect_safe_dishes_from_trace(tool_trace),
+                        extracted,
+                        enforce_profile_budget=True,
+                    )
+                    cur_snacks = [
+                        d
+                        for d in cur_verified
+                        if classify_dish_meal_category(str(d["name"]), d.get("cuisine"))
+                        == "snack"
+                    ]
 
                 if cur_snacks:
                     picked_snacks = _dedupe_and_sort_verified_dishes(
@@ -2906,14 +3031,15 @@ async def run_genie_turn_sse(
     _TURN_TOOL_CACHE.pop(turn_key, None)
 
     # Rule 6: If Genie searched/suggested dishes or asked about replacing the cart without
-    # completing a fresh preview_order in this turn, invalidate any earlier pending confirmation
-    # so a subsequent "yes" to the suggestion/swap question can NEVER place an order.
+    # completing a fresh preview_order or high-value step-2 handoff in this turn, invalidate
+    # any earlier pending confirmation so a subsequent "yes" can NEVER place an order.
     invalidate_stale_confirmation = (
         rejected_confirmation_this_turn
         or ((pending_conf_id is not None or pending_budget_override) and user_rejected)
         or (
             searched_or_suggested_this_turn
             and not preview_succeeded_this_turn
+            and not step2_issued_this_turn
             and placed_order_this_turn is None
         )
     )
@@ -2939,10 +3065,10 @@ async def run_genie_turn_sse(
             user_id, raw_suggested_dishes, extracted
         )
 
-    # Final grounding check: never emit invented dishes/prices/ETAs/spice in text!
+    # Final grounding check: never emit invented dishes/prices/ETAs/spice in text, and
+    # never claim unknown/untracked allergens prove a dish is safe!
     has_non_search_action = any(
-        t.get("ok")
-        and t.get("name")
+        t.get("name")
         in (
             "add_to_cart",
             "preview_order",
@@ -2951,9 +3077,53 @@ async def run_genie_turn_sse(
             "cancel_order",
             "view_cart",
         )
+        and (
+            t.get("ok")
+            or t.get("name") in ("preview_order", "place_order", "track_order", "cancel_order", "view_cart")
+            or t.get("error_code")
+            in (
+                "BUDGET_EXCEEDED",
+                "ALLERGEN_VIOLATION",
+                "UNSUPPORTED_ALLERGEN",
+                "ALLERGEN_DATA_MISSING",
+                "DIET_VIOLATION",
+                "DISLIKED_FOOD_BLOCKED",
+                "RESTAURANT_CLOSED",
+                "CROSS_CITY_ORDER_NOT_ALLOWED",
+            )
+        )
         for t in tool_trace
     )
     if (
+        active_unsupported_allergens
+        and not preview_succeeded_this_turn
+        and placed_order_this_turn is None
+    ):
+        suggested_dishes_for_ui = []
+        low_ft = (final_text or "").lower()
+        acknowledges_untracked = any(
+            k in low_ft
+            for k in (
+                "cannot verify",
+                "can't verify",
+                "cannot guarantee",
+                "can't guarantee",
+                "untracked",
+                "not tracked",
+                "only tracks",
+                "unknown allergen",
+            )
+        )
+        if not acknowledges_untracked or _looks_like_dish_or_menu_claim(final_text):
+            with get_session_factory()() as db:
+                u_obj = db.get(User, user_id)
+                u_city = u_obj.city if u_obj is not None else "your city"
+            final_text = _build_grounded_no_match_reply(
+                u_city,
+                requested_dish=requested_dish,
+                unsupported_allergens=active_unsupported_allergens,
+            )
+    elif (
         not preview_succeeded_this_turn
         and placed_order_this_turn is None
         and not has_non_search_action
@@ -2973,7 +3143,9 @@ async def run_genie_turn_sse(
                 u_obj = db.get(User, user_id)
                 u_city = u_obj.city if u_obj is not None else "your city"
             final_text = _build_grounded_no_match_reply(
-                u_city, requested_dish=requested_dish
+                u_city,
+                requested_dish=requested_dish,
+                unsupported_allergens=active_unsupported_allergens,
             )
 
     # Stream final assistant text in readable chunks for responsive UI rendering.
