@@ -2,12 +2,14 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { ChevronDown, ChevronUp, Eye, EyeOff } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ChevronDown, ChevronUp, Eye, EyeOff, Loader2 } from "lucide-react";
 import { AuthShowcaseLayout } from "@/components/AuthShowcaseLayout";
-import { ApiError, createDemoEvalToken, login, setStoredToken } from "@/lib/api";
+import { createDemoEvalToken, login, setStoredToken } from "@/lib/api";
 import { CITIES, KNOWN_ALLERGENS, type DietType } from "@/lib/types";
 import {
+  type AuthErrorDisplay,
+  formatAuthError,
   type LoginFieldErrors,
   validateLoginForm,
   validateOptionalWholeBudget,
@@ -19,7 +21,7 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<LoginFieldErrors>({});
-  const [formError, setFormError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<AuthErrorDisplay | null>(null);
   const [submittingLogin, setSubmittingLogin] = useState(false);
 
   const [showDemo, setShowDemo] = useState(false);
@@ -31,8 +33,17 @@ export default function LoginPage() {
   const [demoError, setDemoError] = useState<string | null>(null);
   const [submittingDemo, setSubmittingDemo] = useState(false);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const prefill = new URLSearchParams(window.location.search).get("email");
+    if (prefill && prefill.trim()) {
+      setEmail(prefill.trim());
+    }
+  }, []);
+
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingLogin) return;
     setFormError(null);
 
     const errors = validateLoginForm(email, password);
@@ -47,13 +58,12 @@ export default function LoginPage() {
       setStoredToken(res.token);
       router.push("/");
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setFormError("Incorrect email or password");
-      } else {
-        setFormError(
-          err instanceof Error ? err.message : "Unable to log in right now."
-        );
-      }
+      const formatted = formatAuthError(err, "login");
+      setFormError(
+        formatted.message
+          ? formatted
+          : { message: "Incorrect email or password" }
+      );
     } finally {
       setSubmittingLogin(false);
     }
@@ -80,9 +90,7 @@ export default function LoginPage() {
       setStoredToken(res.token);
       router.push("/");
     } catch (err) {
-      setDemoError(
-        err instanceof Error ? err.message : "Unable to start demo session."
-      );
+      setDemoError(formatAuthError(err, "login").message);
     } finally {
       setSubmittingDemo(false);
     }
@@ -195,15 +203,32 @@ export default function LoginPage() {
             role="alert"
             className="rounded-2xl border border-[#B43B2E]/30 bg-[#FCECE9] px-3.5 py-2.5 text-xs font-medium text-[#B43B2E]"
           >
-            {formError}
+            <span>{formError.message}</span>
+            {formError.action === "signup" && (
+              <>
+                {" "}
+                <Link
+                  href={
+                    email.trim()
+                      ? `/signup?email=${encodeURIComponent(email.trim())}`
+                      : "/signup"
+                  }
+                  className="font-bold text-[#2B2321] underline decoration-[#B43B2E] decoration-2 underline-offset-2 hover:text-[#B43B2E]"
+                >
+                  Please sign up
+                </Link>
+              </>
+            )}
           </div>
         )}
 
         <button
           type="submit"
           disabled={submittingLogin}
-          className="btn-lift w-full rounded-full bg-[#2B2321] py-3 text-sm font-bold text-[#FAF6EE] hover:bg-[#3F3431] disabled:cursor-not-allowed disabled:opacity-50"
+          aria-busy={submittingLogin}
+          className="btn-lift flex w-full items-center justify-center gap-2 rounded-full bg-[#2B2321] py-3 text-sm font-bold text-[#FAF6EE] hover:bg-[#3F3431] disabled:cursor-not-allowed disabled:opacity-50"
         >
+          {submittingLogin && <Loader2 className="h-4 w-4 animate-spin" />}
           {submittingLogin ? "Signing in..." : "Log in"}
         </button>
       </form>
@@ -352,8 +377,10 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={submittingDemo}
-              className="btn-lift w-full rounded-full bg-[#F4DC6B] py-2.5 text-xs font-bold text-[#2B2321] hover:bg-[#EBD052] disabled:cursor-not-allowed disabled:opacity-50"
+              aria-busy={submittingDemo}
+              className="btn-lift flex w-full items-center justify-center gap-2 rounded-full bg-[#F4DC6B] py-2.5 text-xs font-bold text-[#2B2321] hover:bg-[#EBD052] disabled:cursor-not-allowed disabled:opacity-50"
             >
+              {submittingDemo && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {submittingDemo ? "Starting demo..." : "Continue with demo"}
             </button>
           </form>

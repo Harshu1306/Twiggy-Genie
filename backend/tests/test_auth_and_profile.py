@@ -228,6 +228,8 @@ def test_login_validation_and_uniform_error_message(client: TestClient) -> None:
     assert unknown_email.json()["error_code"] == "INVALID_CREDENTIALS"
     assert wrong_pw.json()["message"] == "Incorrect email or password"
     assert unknown_email.json()["message"] == "Incorrect email or password"
+    assert wrong_pw.json()["account_exists"] is True
+    assert unknown_email.json()["account_exists"] is False
 
 
 def test_eval_token_budget_validation_preserves_contract(client: TestClient) -> None:

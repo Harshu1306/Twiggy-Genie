@@ -155,11 +155,12 @@ def _check_budget_constraints(
     exceeds_profile_budget = False
     if user.default_budget is not None and total_rupees > user.default_budget:
         if not override_profile_budget:
+            diff = total_rupees - user.default_budget
             raise ServiceError(
                 "BUDGET_EXCEEDED",
-                f"Order total ₹{total_rupees} exceeds your profile default budget of "
-                f"₹{user.default_budget}. Ask the user to confirm exceeding their budget "
-                f"and pass override_profile_budget=True.",
+                f"Your cart is ₹{total_rupees}, which is ₹{diff} above your usual "
+                f"₹{user.default_budget} budget. Would you like to continue or find something "
+                f"cheaper?",
                 http_status=422,
                 extra={
                     "total_rupees": total_rupees,
@@ -169,8 +170,8 @@ def _check_budget_constraints(
             )
         exceeds_profile_budget = True
         warnings.append(
-            f"Order total ₹{total_rupees} exceeds your profile default budget of "
-            f"₹{user.default_budget} (explicitly overridden)."
+            f"Your cart total of ₹{total_rupees} is above your usual ₹{user.default_budget} "
+            "budget (approved by you)."
         )
 
     return exceeds_profile_budget, warnings
@@ -391,7 +392,7 @@ def place_order(
     if conf.expires_at <= current_time:
         raise ServiceError(
             "CONFIRMATION_EXPIRED",
-            "Confirmation ID has expired. Please preview the order again.",
+            "That order preview has expired. Let's preview your cart again before placing it.",
             http_status=410,
         )
 
@@ -430,8 +431,8 @@ def place_order(
     if conf.cart_hash != live_cart_hash or conf.total_rupees != total:
         raise ServiceError(
             "CART_CHANGED",
-            "Your cart, profile, or restrictions changed since preview_order. "
-            "Please call preview_order again.",
+            "Your cart or preferences changed after the preview. "
+            "Let's do a quick fresh preview before placing your order.",
             http_status=409,
         )
 
@@ -482,9 +483,8 @@ def place_order(
             ok=False,
             error_code="HIGH_VALUE_SECOND_CONFIRMATION_REQUIRED",
             message=(
-                f"Order total ₹{total} exceeds ₹{settings.high_value_threshold_rupees}. "
-                "A second explicit confirmation is required. Ask the user to confirm again and "
-                "call place_order with the returned second_confirmation_id."
+                f"Your order total is ₹{total}, which is above "
+                f"₹{settings.high_value_threshold_rupees}. Please confirm once more to place it."
             ),
             second_confirmation_id=step2_id,
             second_confirmation_expires_at=step2_expires,

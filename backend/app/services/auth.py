@@ -6,6 +6,7 @@ import uuid
 
 from pwdlib import PasswordHash
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import ApiToken, ChatSession, User, utcnow
@@ -27,6 +28,7 @@ from app.services.geo import (
 from app.services.guardrails import (
     DATASET_ALLERGENS,
     canonicalize_allergens,
+    find_unsupported_allergens,
     normalize_disliked_foods,
     resolve_allergen_inputs,
 )
@@ -64,7 +66,7 @@ def signup(session: Session, req: SignupRequest) -> tuple[User, str]:
     if existing is not None:
         raise ServiceError(
             "EMAIL_EXISTS",
-            "An account with this email already exists. Try logging in instead.",
+            "An account with this email already exists. Please sign in instead.",
             409,
         )
 
@@ -91,9 +93,17 @@ def signup(session: Session, req: SignupRequest) -> tuple[User, str]:
         is_eval=False,
     )
     session.add(user)
-    session.flush()
-    _, raw_token = issue_api_token(session, user, label="session")
-    session.commit()
+    try:
+        session.flush()
+        _, raw_token = issue_api_token(session, user, label="session")
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise ServiceError(
+            "EMAIL_EXISTS",
+            "An account with this email already exists. Please sign in instead.",
+            409,
+        ) from exc
     session.refresh(user)
     return user, raw_token
 
@@ -101,8 +111,20 @@ def signup(session: Session, req: SignupRequest) -> tuple[User, str]:
 def login(session: Session, req: LoginRequest) -> tuple[User, str]:
     email_norm = req.email.strip().lower()
     user = session.scalar(select(User).where(User.email == email_norm))
-    if user is None or not verify_password(req.password, user.password_hash):
-        raise ServiceError("INVALID_CREDENTIALS", "Incorrect email or password", 401)
+    if user is None:
+        raise ServiceError(
+            "INVALID_CREDENTIALS",
+            "Incorrect email or password",
+            401,
+            extra={"account_exists": False},
+        )
+    if not verify_password(req.password, user.password_hash):
+        raise ServiceError(
+            "INVALID_CREDENTIALS",
+            "Incorrect email or password",
+            401,
+            extra={"account_exists": True},
+        )
 
     _, raw_token = issue_api_token(session, user, label="session")
     session.commit()
@@ -233,15 +255,28 @@ def update_profile(
         base_allergens = req.allergens if req.allergens is not None else list(user.allergens or [])
         matched, unmatched = resolve_allergen_inputs(base_allergens, req.allergen_text)
         unmatched_allergens = unmatched
+        persisted_allergens = canonicalize_allergens([*matched, *unmatched])
         if unmatched:
             supported = ", ".join(sorted(DATASET_ALLERGENS))
             warnings.append(
                 f"We cannot guarantee safety for: {', '.join(unmatched)}. "
-                f"Our menu dataset only tracks these allergens: {supported}."
+                f"Our menu dataset only tracks these allergens: {supported}. "
+                "Dish recommendations and ordering are blocked until untracked allergens are "
+                "removed from your profile."
             )
-        if matched != list(user.allergens or []):
-            user.allergens = matched
+        if persisted_allergens != list(user.allergens or []):
+            user.allergens = persisted_allergens
             changed = True
+    else:
+        unmatched_allergens = find_unsupported_allergens(user.allergens)
+        if unmatched_allergens:
+            supported = ", ".join(sorted(DATASET_ALLERGENS))
+            warnings.append(
+                f"We cannot guarantee safety for: {', '.join(unmatched_allergens)}. "
+                f"Our menu dataset only tracks these allergens: {supported}. "
+                "Dish recommendations and ordering are blocked until untracked allergens are "
+                "removed from your profile."
+            )
 
     if req.disliked_foods is not None or req.disliked_foods_text is not None:
         new_disliked = normalize_disliked_foods(req.disliked_foods, req.disliked_foods_text)

@@ -17,6 +17,11 @@ test("parseAllergenInput maps aliases like milk and prawns and flags unmatched t
     { input: "milk", mappedTo: "dairy" },
     { input: "prawns", mappedTo: "shellfish" },
   ]);
+
+  // Persisted unsupported allergens from profile.allergens remain flagged in unmatched
+  const persisted = parseAllergenInput(["peanut", "sesame"], "");
+  assert.deepEqual(persisted.matched, ["peanut"]);
+  assert.deepEqual(persisted.unmatched, ["sesame"]);
 });
 
 test("parseDislikedFoods normalizes and deduplicates comma-separated terms", () => {
@@ -78,4 +83,21 @@ test("PreferencesPanel places Price preference between Diet and Allergies using 
   assert.ok(panelSrc.includes("default_budget: budgetCheck.value ?? undefined"));
   assert.ok(panelSrc.includes("clear_default_budget: budgetCheck.value === null"));
   assert.ok(panelSrc.includes("Leave empty for no limit"));
+});
+
+test("PreferencesPanel and ProfilePage persist and allow removing untracked allergens", () => {
+  const panelSrc = fs.readFileSync(
+    path.resolve("src/components/PreferencesPanel.tsx"),
+    "utf8"
+  );
+  assert.ok(panelSrc.includes("customPersistedAllergens"));
+  assert.ok(panelSrc.includes("removeCustomAllergen"));
+  assert.ok(panelSrc.includes("Untracked allergen(s) active:"));
+
+  const profileSrc = fs.readFileSync(
+    path.resolve("src/app/profile/page.tsx"),
+    "utf8"
+  );
+  assert.ok(profileSrc.includes("Remove untracked allergen"));
+  assert.ok(profileSrc.includes("We cannot guarantee safety for:"));
 });

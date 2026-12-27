@@ -15,8 +15,6 @@ import {
   RotateCcw,
   Send,
   Sparkles,
-  Volume2,
-  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -32,11 +30,11 @@ import {
 } from "@/lib/dragCart";
 import {
   type BrowserSpeechRecognition,
-  formatSpokenReplyText,
+  formatVoiceRecognitionError,
   getSpeechRecognitionCtor,
   getTimeBasedSuggestion,
   HINGLISH_EXAMPLE_CHIP,
-  isSpeechSynthesisSupported,
+  isLowConfidenceVoiceResult,
   mergeTranscriptIntoInput,
   type TimeBasedSuggestion,
 } from "@/lib/voiceAndTime";
@@ -107,11 +105,11 @@ export function ChatPanel({
   const [timeSuggestion, setTimeSuggestion] =
     useState<TimeBasedSuggestion | null>(null);
   const [listening, setListening] = useState(false);
+  const [processingVoice, setProcessingVoice] = useState(false);
   const [heardText, setHeardText] = useState<string | null>(null);
+  const [heardLowConfidence, setHeardLowConfidence] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
-  const [speakReplies, setSpeakReplies] = useState(false);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const lastSpokenIdRef = useRef<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -128,27 +126,8 @@ export function ChatPanel({
       } catch {
         // ignore cleanup errors
       }
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
     };
   }, []);
-
-  useEffect(() => {
-    if (!speakReplies || streaming) return;
-    if (!isSpeechSynthesisSupported()) return;
-    const lastAssistant = [...messages]
-      .reverse()
-      .find((m) => m.role === "assistant" && m.content.trim().length > 0);
-    if (!lastAssistant || lastAssistant.id === lastSpokenIdRef.current) return;
-    lastSpokenIdRef.current = lastAssistant.id;
-    const spoken = formatSpokenReplyText(lastAssistant.content);
-    if (!spoken) return;
-    window.speechSynthesis.cancel();
-    const utterance = new window.SpeechSynthesisUtterance(spoken);
-    utterance.lang = "en-IN";
-    window.speechSynthesis.speak(utterance);
-  }, [messages, streaming, speakReplies]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -167,6 +146,7 @@ export function ChatPanel({
     setVoiceNotice(null);
 
     if (listening) {
+      setProcessingVoice(true);
       try {
         recognitionRef.current?.stop();
       } catch {
@@ -188,62 +168,61 @@ export function ChatPanel({
     recognition.lang = "en-IN";
     recognition.interimResults = true;
     recognition.continuous = false;
+    if ("maxAlternatives" in recognition) {
+      recognition.maxAlternatives = 3;
+    }
 
     recognition.onresult = (event) => {
       const parts: string[] = [];
+      let sawFinal = false;
+      let latestConfidence: number | undefined;
       for (let i = 0; i < event.results.length; i++) {
-        const chunk = event.results[i]?.[0]?.transcript;
+        const res = event.results[i];
+        const chunk = res?.[0]?.transcript;
         if (chunk) parts.push(chunk);
+        if (res?.isFinal) {
+          sawFinal = true;
+          latestConfidence = res?.[0]?.confidence;
+        }
       }
       const heard = mergeTranscriptIntoInput("", parts.join(" "));
       if (heard) {
         // Show heard text in the input box so the user checks it before sending (never auto-send).
         setInput(heard);
         setHeardText(heard);
+        if (sawFinal) {
+          setProcessingVoice(false);
+          setHeardLowConfidence(
+            isLowConfidenceVoiceResult(heard, latestConfidence)
+          );
+        }
       }
     };
 
     recognition.onerror = (event) => {
       setListening(false);
-      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-        setVoiceNotice("Microphone permission was denied.");
-      } else if (event.error === "no-speech") {
-        setVoiceNotice("No speech heard. Tap the mic to try again.");
-      } else {
-        setVoiceNotice("Voice input stopped. Please try again or type instead.");
+      setProcessingVoice(false);
+      const errMsg = formatVoiceRecognitionError(event.error);
+      if (errMsg) {
+        setVoiceNotice(errMsg);
       }
     };
 
     recognition.onend = () => {
       setListening(false);
+      setProcessingVoice(false);
     };
 
     recognitionRef.current = recognition;
     setHeardText(null);
+    setHeardLowConfidence(false);
+    setProcessingVoice(false);
     setListening(true);
     try {
       recognition.start();
     } catch {
       setListening(false);
       setVoiceNotice("Could not start voice input. Please try again.");
-    }
-  }
-
-  function toggleSpeakReplies() {
-    setVoiceNotice(null);
-    if (!speakReplies && !isSpeechSynthesisSupported()) {
-      setVoiceNotice("Spoken replies are not supported in this browser.");
-      return;
-    }
-    const next = !speakReplies;
-    setSpeakReplies(next);
-    if (!next && typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    } else if (next) {
-      const latest = [...messages]
-        .reverse()
-        .find((m) => m.role === "assistant" && m.content.trim().length > 0);
-      lastSpokenIdRef.current = latest?.id ?? null;
     }
   }
 
@@ -258,8 +237,10 @@ export function ChatPanel({
       }
       setListening(false);
     }
+    setProcessingVoice(false);
     setInput("");
     setHeardText(null);
+    setHeardLowConfidence(false);
     setVoiceNotice(null);
     onSend(trimmed);
   }
@@ -338,31 +319,6 @@ export function ChatPanel({
               <span>{timeSuggestion.label}</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={toggleSpeakReplies}
-            aria-pressed={speakReplies}
-            aria-label={
-              speakReplies ? "Mute spoken replies" : "Read replies aloud"
-            }
-            title={
-              speakReplies ? "Mute spoken replies" : "Read replies aloud"
-            }
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition focus:outline-none focus:ring-2 focus:ring-[#2B2321] ${
-              speakReplies
-                ? "border-[#2B2321] bg-[#2B2321] text-[#FAF6EE]"
-                : "border-[#E6DDD0] bg-[#FAF6EE] text-[#6C5F5A] hover:text-[#2B2321]"
-            }`}
-          >
-            {speakReplies ? (
-              <Volume2 className="h-3.5 w-3.5 text-[#F4DC6B]" />
-            ) : (
-              <VolumeX className="h-3.5 w-3.5" />
-            )}
-            <span className="hidden sm:inline">
-              {speakReplies ? "Voice on" : "Read aloud"}
-            </span>
-          </button>
         </div>
       </div>
 
@@ -815,10 +771,10 @@ export function ChatPanel({
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E6C84F] bg-[#FBF2C4] px-4 py-2.5 text-xs">
             <span className="font-semibold text-[#2B2321]">
               {pendingBudgetOverride
-                ? "Total exceeds your profile default budget. Allow override?"
+                ? "This cart is above your usual budget — would you like to continue anyway?"
                 : pendingConfirmationStep === 2
-                ? "High-value order (> ₹2,000): second explicit confirmation required."
-                : "Cart preview ready. Confirm to place your order?"}
+                ? "Double-check: this order is above ₹2,000. Confirm once more to place it."
+                : "Your preview is ready — confirm whenever you'd like to place it."}
             </span>
             <button
               type="button"
@@ -831,43 +787,83 @@ export function ChatPanel({
             >
               <Check className="h-3.5 w-3.5 text-[#F4DC6B]" />
               {pendingBudgetOverride
-                ? "Yes, override budget"
+                ? "Yes, continue anyway"
                 : pendingConfirmationStep === 2
-                ? "Yes, confirm high-value order"
+                ? "Yes, confirm order"
                 : "Yes, place order"}
             </button>
           </div>
         )}
 
-      {/* Voice status / heard transcript / browser support notice */}
-      {(listening || heardText || voiceNotice) && (
+      {/* Voice input status: listening, processing, transcript review, or error notice */}
+      {(listening || processingVoice || heardText || voiceNotice) && (
         <div
           role="status"
+          aria-live="polite"
           className="flex items-center justify-between gap-2 border-t border-[#E6DDD0] bg-[#FAF6EE] px-4 py-1.5 text-[11px] text-[#2B2321]"
         >
-          <span>
-            {voiceNotice ? (
-              voiceNotice
-            ) : listening ? (
-              "Listening… speak now. Your words will appear in the box before sending."
-            ) : (
-              <>
-                Heard: <strong>&ldquo;{heardText}&rdquo;</strong> — check the
-                box and press Send.
-              </>
+          <div className="flex flex-wrap items-center gap-2">
+            {listening && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#FCECE9] px-2 py-0.5 text-[10px] font-bold text-[#B43B2E]">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#B43B2E]" />
+                Listening
+              </span>
             )}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              setHeardText(null);
-              setVoiceNotice(null);
-            }}
-            aria-label="Dismiss voice notice"
-            className="rounded p-0.5 text-[#6C5F5A] hover:text-[#2B2321]"
-          >
-            <X className="h-3 w-3" />
-          </button>
+            {!listening && processingVoice && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#FBF2C4] px-2 py-0.5 text-[10px] font-bold text-[#8A5A00]">
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                Processing
+              </span>
+            )}
+
+            <span>
+              {voiceNotice ? (
+                voiceNotice
+              ) : listening ? (
+                heardText ? (
+                  <>
+                    Listening… <strong>&ldquo;{heardText}&rdquo;</strong>
+                  </>
+                ) : (
+                  "Listening (English / Hinglish)… speak now. Your words appear in the box before sending."
+                )
+              ) : processingVoice ? (
+                "Processing what you said…"
+              ) : heardLowConfidence ? (
+                <>
+                  Heard: <strong>&ldquo;{heardText}&rdquo;</strong> — audio
+                  seemed unclear, so please check or edit before pressing Send.
+                </>
+              ) : pendingConfirmationStep > 0 ? (
+                <>
+                  Heard: <strong>&ldquo;{heardText}&rdquo;</strong> — review
+                  before pressing Send (voice never auto-confirms orders).
+                </>
+              ) : (
+                <>
+                  Heard: <strong>&ldquo;{heardText}&rdquo;</strong> — check the
+                  box and press Send.
+                </>
+              )}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!listening && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHeardText(null);
+                  setHeardLowConfidence(false);
+                  setVoiceNotice(null);
+                }}
+                aria-label="Dismiss voice notice"
+                className="rounded p-0.5 text-[#6C5F5A] hover:text-[#2B2321]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 

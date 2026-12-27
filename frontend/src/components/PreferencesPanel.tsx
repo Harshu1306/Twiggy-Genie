@@ -86,12 +86,24 @@ export function PreferencesPanel({
     [selectedAllergens, allergenText]
   );
 
+  const customPersistedAllergens = useMemo(
+    () =>
+      selectedAllergens.filter(
+        (a) => !(DATASET_ALLERGENS as readonly string[]).includes(a)
+      ),
+    [selectedAllergens]
+  );
+
   function toggleAllergen(allergen: string) {
     setSelectedAllergens((prev) =>
       prev.includes(allergen)
         ? prev.filter((a) => a !== allergen)
         : [...prev, allergen]
     );
+  }
+
+  function removeCustomAllergen(allergen: string) {
+    setSelectedAllergens((prev) => prev.filter((a) => a !== allergen));
   }
 
   function handleCityChange(nextCity: string) {
@@ -169,7 +181,7 @@ export function PreferencesPanel({
       setBudgetText(res.default_budget ? String(res.default_budget) : "");
       setSelectedAllergens(res.allergens);
       setDislikedText(res.disliked_foods.join(", "));
-      setAllergenText(res.unmatched_allergens.join(", "));
+      setAllergenText("");
       setWarnings(res.warnings || []);
       setSavedNotice("Preferences saved.");
       onSaved(res);
@@ -226,6 +238,20 @@ export function PreferencesPanel({
           )}
         </div>
       </button>
+
+      {!open && customPersistedAllergens.length > 0 && (
+        <div
+          role="alert"
+          className="mx-4 mb-3 flex items-start gap-1.5 rounded-2xl border border-[#E6C84F] bg-[#FBF2C4] px-3 py-2 text-[11px] text-[#2B2321]"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8A5A00]" />
+          <span>
+            Untracked allergen(s) active:{" "}
+            <strong>{customPersistedAllergens.join(", ")}</strong>. Ordering is
+            blocked until removed in Edit.
+          </span>
+        </div>
+      )}
 
       {open && (
         <form
@@ -410,6 +436,22 @@ export function PreferencesPanel({
                 );
               })}
             </div>
+            {customPersistedAllergens.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {customPersistedAllergens.map((a) => (
+                  <button
+                    key={a}
+                    type="button"
+                    onClick={() => removeCustomAllergen(a)}
+                    title={`Remove untracked allergen ${a}`}
+                    className="inline-flex items-center gap-1 rounded-full border border-[#8A5A00] bg-[#FBF2C4] px-2.5 py-1 text-[11px] font-semibold text-[#2B2321] transition hover:bg-[#F4DC6B]"
+                  >
+                    <span>{a}</span>
+                    <span aria-hidden="true">×</span>
+                  </button>
+                ))}
+              </div>
+            )}
             <input
               id="pref-allergen-text"
               type="text"
@@ -436,7 +478,9 @@ export function PreferencesPanel({
                   We cannot guarantee safety for:{" "}
                   <strong>{liveAllergenParse.unmatched.join(", ")}</strong>. Our
                   menu dataset only tracks{" "}
-                  {DATASET_ALLERGENS.join(", ")}.
+                  {DATASET_ALLERGENS.join(", ")}. Dish recommendations and
+                  ordering are blocked while untracked allergens are active —
+                  click an untracked allergen tag above and save to remove it.
                 </span>
               </div>
             )}

@@ -596,3 +596,65 @@ async def test_genie_never_repeats_executed_tool_calls_masks_raw_urls_and_never_
             assert orders[0]["total_rupees"] == 343
     finally:
         set_llm_provider_override(None)
+
+
+@pytest.mark.asyncio
+async def test_gemini_fallback_adds_thought_signature_and_groups_parallel_tool_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test: Groq -> Gemini mid-turn fallback must include thoughtSignature on
+    replayed functionCall parts and group consecutive tool responses into one user turn."""
+    captured: list[dict[str, Any]] = []
+
+    class _CapturingClient(_FakeAsyncClient):
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            captured.append(kwargs.get("json") or {})
+            return await super().post(url, **kwargs)
+
+    responses = [
+        httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Found two options for you."}]}}],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 12},
+            },
+        )
+    ]
+    counter = [0]
+    monkeypatch.setattr(
+        "app.agent.llm.httpx.AsyncClient",
+        lambda **kwargs: _CapturingClient(responses, counter),
+    )
+
+    provider = GeminiProvider(api_key="AIza_test_only", model="gemini-2.5-flash")
+    # Messages produced by Groq on round 1 (no raw_parts) with 2 parallel tool calls
+    messages = [
+        {"role": "user", "content": "show veg dinner options"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "name": "search_restaurants", "arguments": {"query": "veg"}},
+                {"id": "c2", "name": "get_menu", "arguments": {"restaurant_id": "R001"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "search_restaurants", "content": '{"restaurants": []}'},
+        {"role": "tool", "tool_call_id": "c2", "name": "get_menu", "content": '{"dishes": []}'},
+    ]
+
+    resp = await provider.complete(system_prompt="sys", messages=messages, tools=[])
+    assert resp.text == "Found two options for you."
+    assert len(captured) == 1
+
+    contents = captured[0]["contents"]
+    assert len(contents) == 3  # user, model(2 functionCalls), user(2 grouped functionResponses)
+    assert contents[1]["role"] == "model"
+    assert len(contents[1]["parts"]) == 2
+    for part in contents[1]["parts"]:
+        assert "functionCall" in part
+        assert part.get("thoughtSignature") == "skip_thought_signature_validator"
+
+    assert contents[2]["role"] == "user"
+    assert len(contents[2]["parts"]) == 2
+    assert contents[2]["parts"][0]["functionResponse"]["name"] == "search_restaurants"
+    assert contents[2]["parts"][1]["functionResponse"]["name"] == "get_menu"

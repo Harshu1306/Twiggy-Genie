@@ -508,9 +508,7 @@ def _looks_like_dish_or_menu_claim(text: str) -> bool:
         return True
     # Single strong dish-card signature (price + delimiter, ignoring thousands commas like ₹2,000)
     raw_no_num_commas = re.sub(r"(?<=\d),(?=\d)", "", raw)
-    if re.search(r"₹\s*\d", low) and re.search(r"[—–\-|,]", raw_no_num_commas):
-        return True
-    return False
+    return bool(re.search(r"₹\s*\d", low) and re.search(r"[—–\-|,]", raw_no_num_commas))
 
 
 def _is_food_search_request(
@@ -560,12 +558,13 @@ def _is_food_search_request(
         )
     ):
         return True
-    if not cart_had_items and re.search(
-        r"\b(?:suggest|recommend|find|hungry|craving|mangwao|khana|food|meal|dish|menu|ideas)\b",
-        low,
-    ):
-        return True
-    return False
+    return bool(
+        not cart_had_items
+        and re.search(
+            r"\b(?:suggest|recommend|find|hungry|craving|mangwao|khana|food|meal|dish|menu|ideas)\b",
+            low,
+        )
+    )
 
 
 def _recheck_suggested_dishes_in_db(
@@ -696,10 +695,8 @@ def _find_open_snack_restaurants_in_db(
                 if extracted.max_eta_minutes is not None and d_eta > extracted.max_eta_minutes:
                     continue
                 has_safe_snack = True
-                if d_eta < best_eta:
-                    best_eta = d_eta
-                if dish.price < best_price:
-                    best_price = dish.price
+                best_eta = min(best_eta, d_eta)
+                best_price = min(best_price, dish.price)
             if has_safe_snack:
                 is_street = 0 if classify_cuisine_meal_category(rest.cuisine) == "snack" else 1
                 ranked.append((is_street, best_eta, best_price, -rest.rating, rest.id))
@@ -787,9 +784,12 @@ def _diagnose_no_snack_reason_in_db(
                 if not violations:
                     if budget_cap is not None and dish.price > budget_cap:
                         budget_blocks += 1
-                    if extracted.max_eta_minutes is not None:
-                        if dish_eta_minutes(dish.prep_minutes, t_mins) > extracted.max_eta_minutes:
-                            eta_blocks += 1
+                    if (
+                        extracted.max_eta_minutes is not None
+                        and dish_eta_minutes(dish.prep_minutes, t_mins)
+                        > extracted.max_eta_minutes
+                    ):
+                        eta_blocks += 1
                     if extracted.spice_min is not None and dish.spice_level < extracted.spice_min:
                         spice_blocks += 1
                     if extracted.spice_max is not None and dish.spice_level > extracted.spice_max:
@@ -1423,7 +1423,116 @@ def _build_suggestions_reply_from_menus(
     return "\n".join(lines)
 
 
-def _format_preview_reply(preview_result: dict[str, Any]) -> str:
+_HINGLISH_DETECT_RE = re.compile(
+    r"[\u0900-\u097F]|"
+    r"\b(?:kuch|teekha|tikha|mangwao|mangwa|haan|haanji|hanji|nahi|nahin|chahiye|"
+    r"ke\s+andar|bina|khana|kam\s+teekha|zyada|pehla|dusra|doosra|teesra|kardo|"
+    r"kar\s+do|bhej\s+do|bhejdo|wala|waala|batao|dikhao|rupaye|chalega|theek\s+hai|"
+    r"thik\s+hai|rehne\s+do|hata\s+ke|daal\s+do|shakahari|mat\s+karo|chhodo)\b",
+    re.IGNORECASE,
+)
+
+_LEAKED_TECH_INSTRUCTION_RE = re.compile(
+    r"(?:(?:Ask\s+the\s+user\s+to\s+[^.]*\s+and\s+)?"
+    r"(?:pass|call|use|set|include|provide)\s+"
+    r"`?(?:override_profile_budget|replace_cart|confirmation_id|second_confirmation_id|"
+    r"preview_order|place_order|add_to_cart|view_cart|get_menu|search_restaurants|"
+    r"safe_only|dish_id|restaurant_id|mode)(?:\s*=\s*[^\s.,;)`]+|\([^)]*\))?`?[^.!?]*[.!?]?)",
+    re.IGNORECASE,
+)
+
+_LEAKED_PARAM_TOKEN_RE = re.compile(
+    r"`?(?:override_profile_budget|replace_cart|confirmation_id|second_confirmation_id|"
+    r"dish_id|restaurant_id|safe_only)\s*=\s*[^\s,;)`.!?]+`?",
+    re.IGNORECASE,
+)
+
+_LEAKED_TOOL_NAME_RE = re.compile(
+    r"`(?:preview_order|place_order|add_to_cart|view_cart|get_menu|search_restaurants|"
+    r"track_order|cancel_order|override_profile_budget|replace_cart|confirmation_id|"
+    r"second_confirmation_id)`",
+    re.IGNORECASE,
+)
+
+
+def _is_hinglish_message(text: str) -> bool:
+    return bool(_HINGLISH_DETECT_RE.search(text or ""))
+
+
+def _sanitize_conversational_reply(text: str) -> str:
+    """Remove leaked internal API parameters, tool names, or developer instructions."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return cleaned
+    cleaned = _LEAKED_TECH_INSTRUCTION_RE.sub("", cleaned)
+    cleaned = _LEAKED_PARAM_TOKEN_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_NAME_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _humanize_tool_error(res: dict[str, Any], *, hinglish: bool = False) -> str:
+    """Convert a structured tool error into a warm, human conversational reply."""
+    code = str(res.get("error_code") or "")
+    if code == "BUDGET_EXCEEDED" and res.get("exceeds_profile_budget"):
+        total = res.get("total_rupees")
+        default_budget = res.get("default_budget")
+        if isinstance(total, int) and isinstance(default_budget, int):
+            diff = total - default_budget
+            if hinglish:
+                return (
+                    f"Aapka cart ₹{total} ka hai, jo aapke ₹{default_budget} ke usual budget "
+                    f"se ₹{diff} zyada hai. Kya aap continue karna chahenge ya kuch sasta dekhein?"
+                )
+            return (
+                f"Your cart is ₹{total}, which is ₹{diff} above your usual ₹{default_budget} "
+                "budget. Would you like to continue or find something cheaper?"
+            )
+    if code == "BUDGET_EXCEEDED":
+        total = res.get("total_rupees")
+        max_b = res.get("max_budget")
+        if isinstance(total, int) and isinstance(max_b, int):
+            if hinglish:
+                return (
+                    f"Yeh ₹{total} ka ho raha hai, jo aapke ₹{max_b} ke budget se zyada hai. "
+                    f"Kya main ₹{max_b} ke andar kuch aur dekhoon?"
+                )
+            return (
+                f"That comes to ₹{total}, which is over your ₹{max_b} budget. "
+                f"Would you like me to find something under ₹{max_b} instead?"
+            )
+    if code == "HIGH_VALUE_SECOND_CONFIRMATION_REQUIRED":
+        if hinglish:
+            return (
+                "Ek baar aur confirm kar dijiye — yeh order ₹2,000 se zyada ka hai. "
+                "'Haan' ya 'yes' boliye aur main order place kar dunga."
+            )
+        return (
+            "Just to double-check — your order is above ₹2,000. "
+            "Reply 'yes' one more time and I'll place it right away."
+        )
+    if code in ("CONFIRMATION_EXPIRED", "CART_CHANGED"):
+        if hinglish:
+            return (
+                "Aapka cart ya preview update ho gaya hai. "
+                "Main ek naya preview bana deta hoon — kya aage badhein?"
+            )
+        return (
+            "Your cart or preview changed since last time. "
+            "Let me prepare a fresh preview before placing the order."
+        )
+    raw_msg = str(res.get("message") or "").strip()
+    sanitized = _sanitize_conversational_reply(raw_msg)
+    if sanitized:
+        return sanitized
+    if hinglish:
+        return "Maaf kijiye, aapki active safety ya cart limits ki wajah se yeh nahi ho paaya."
+    return "I couldn't complete that because of your active safety or cart limits."
+
+
+def _format_preview_reply(preview_result: dict[str, Any], *, hinglish: bool = False) -> str:
     cart = preview_result.get("cart") or {}
     items = cart.get("items") or []
     item_text = ", ".join(
@@ -1432,27 +1541,45 @@ def _format_preview_reply(preview_result: dict[str, Any]) -> str:
     rest_name = cart.get("restaurant_name") or cart.get("restaurant_id") or "the restaurant"
     total = cart.get("total_rupees", 0)
     eta = cart.get("estimated_eta_minutes")
-    eta_part = f", ~{eta} min ETA" if eta is not None else ""
+    if hinglish:
+        eta_part = f", lagbhag {eta} min mein" if eta is not None else ""
+        high_val_note = (
+            " Dhyaan dein, yeh order ₹2,000 se zyada ka hai isliye do baar confirm karna hoga."
+            if preview_result.get("requires_high_value_ack")
+            else ""
+        )
+        return (
+            f"Yeh raha aapka cart preview: {item_text} ({rest_name}) — total ₹{total}{eta_part}."
+            f"{high_val_note} Place karne ke liye 'haan' ya 'yes' boliye."
+        )
+    eta_part = f", arriving in ~{eta} min" if eta is not None else ""
     high_val_note = (
-        " Note: this order is above ₹2,000, so it will need two 'yes' confirmations."
+        " Since this is above ₹2,000, I'll ask you to confirm once more before placing it."
         if preview_result.get("requires_high_value_ack")
         else ""
     )
     return (
-        f"Cart preview: {item_text} from {rest_name} — Total ₹{total}{eta_part}."
-        f"{high_val_note} Reply 'yes' to place this order."
+        f"Here's your cart preview: {item_text} from {rest_name} — ₹{total}{eta_part}."
+        f"{high_val_note} Reply 'yes' whenever you're ready to place it."
     )
 
 
-def _format_order_placed_reply(order: dict[str, Any]) -> str:
+def _format_order_placed_reply(order: dict[str, Any], *, hinglish: bool = False) -> str:
     items = order.get("items") or []
     item_text = ", ".join(f"{it['quantity']}x {it['dish_name']}" for it in items)
     rest_name = order.get("restaurant_name") or order.get("restaurant_id") or ""
+    if hinglish:
+        from_part = f" ({rest_name})" if rest_name else ""
+        items_part = f" — {item_text}{from_part}" if item_text else ""
+        return (
+            f"Ho gaya! Order {order['id']} place ho gaya hai{items_part}, "
+            f"total ₹{order['total_rupees']}, lagbhag {order['eta_minutes']} min mein pahunch jayega."
+        )
     from_part = f" from {rest_name}" if rest_name else ""
     items_part = f" ({item_text}{from_part})" if item_text else ""
     return (
-        f"Order {order['id']} placed{items_part} — ₹{order['total_rupees']}, "
-        f"ETA ~{order['eta_minutes']} min."
+        f"All set! Order {order['id']} is placed{items_part} for ₹{order['total_rupees']}, "
+        f"arriving in ~{order['eta_minutes']} min."
     )
 
 
@@ -1570,7 +1697,14 @@ def _build_system_prompt(
             "cannot be verified for them.\n"
         )
 
-    return f"""You are Twiggy Genie, a safe and helpful AI food-ordering assistant for Twiggy.
+    return f"""You are Twiggy Genie, a warm, friendly, and concise food-ordering assistant for Twiggy.
+
+CONVERSATIONAL STYLE (IMPORTANT):
+- Sound natural, helpful, and human — like a friendly local concierge, never robotic or overly wordy.
+- Match the user's language naturally: reply in clear conversational English when they write in English, and warm natural Hinglish when they write in Hinglish.
+- Keep replies concise and scannable; avoid repeating yourself or giving lengthy disclaimers.
+- NEVER mention internal parameter names, function/tool names, IDs, or developer instructions (such as `override_profile_budget`, `replace_cart`, `confirmation_id`, `preview_order`, `place_order`, `add_to_cart`, `dish_id`, or raw JSON/error codes) in your response to the user.
+- For profile budget alerts, speak naturally — e.g. "Your cart is ₹286, which is ₹86 above your usual ₹200 budget. Would you like to continue or find something cheaper?"
 
 USER PROFILE (authoritative):
 - Name: {user.name}
@@ -1883,6 +2017,7 @@ async def run_genie_turn_sse(
         provider = llm_provider or get_llm_provider()
         use_fast_paths = not getattr(provider, "force_llm_loop", False)
         handled_fast_path = False
+        user_is_hinglish = _is_hinglish_message(user_text)
 
         async with TwiggyMCPClient(mcp_url=mcp_url, bearer_token=bearer_token) as mcp:
             # Zero-LLM-call fast paths for simple deterministic turns (all guardrails still
@@ -1896,8 +2031,11 @@ async def run_genie_turn_sse(
                     pending_conf_step = 0
                     pending_budget_override = False
                     final_text = (
-                        "Okay, I won't place this order. Let me know if you'd like to "
-                        "change your cart or pick something else."
+                        "Theek hai, order place nahi kiya. Cart mein kuch badalna ho ya kuch "
+                        "aur dekhna ho toh bataiye."
+                        if user_is_hinglish
+                        else "No problem, I won't place the order. Let me know if you'd like to "
+                        "tweak your cart or try something else."
                     )
 
                 # Fast Path 1: Explicit "yes" / "haan" to a pending preview or high-value step 2
@@ -1905,8 +2043,11 @@ async def run_genie_turn_sse(
                     handled_fast_path = True
                     if is_retry:
                         final_text = (
-                            "Orders are never placed or repeated on a retry. "
-                            "Please reply 'yes' again if you still want to place your order."
+                            "Retry par order apne aap place nahi hota. Agar aap abhi bhi order "
+                            "karna chahte hain, toh ek baar phir 'haan' ya 'yes' boliye."
+                            if user_is_hinglish
+                            else "I never place an order automatically on a retry. "
+                            "Just reply 'yes' again if you'd still like me to place it."
                         )
                     else:
                         p_args = _merge_restrictions_into_args(
@@ -1940,7 +2081,9 @@ async def run_genie_turn_sse(
                                         "cart_update",
                                         {"cart": empty_cart.model_dump(mode="json")},
                                     )
-                            final_text = _format_order_placed_reply(placed_order_this_turn)
+                            final_text = _format_order_placed_reply(
+                                placed_order_this_turn, hinglish=user_is_hinglish
+                            )
                         elif (
                             p_res.get("error_code") == "HIGH_VALUE_SECOND_CONFIRMATION_REQUIRED"
                             and p_res.get("second_confirmation_id")
@@ -1948,10 +2091,7 @@ async def run_genie_turn_sse(
                             pending_conf_id = str(p_res["second_confirmation_id"])
                             pending_conf_step = 2
                             step2_issued_this_turn = True
-                            final_text = (
-                                "This order is above ₹2,000. Please reply 'yes' a second time "
-                                "to confirm and place it."
-                            )
+                            final_text = _humanize_tool_error(p_res, hinglish=user_is_hinglish)
                         else:
                             if p_res.get("error_code") in (
                                 "CONFIRMATION_EXPIRED",
@@ -1961,10 +2101,7 @@ async def run_genie_turn_sse(
                             ):
                                 pending_conf_id = None
                                 pending_conf_step = 0
-                            final_text = (
-                                p_res.get("message")
-                                or "I couldn't place the order. Please preview your cart again."
-                            )
+                            final_text = _humanize_tool_error(p_res, hinglish=user_is_hinglish)
 
                 # Fast Path 2: User agreed to override profile default_budget
                 elif (
@@ -1998,12 +2135,9 @@ async def run_genie_turn_sse(
                         pending_budget_override = False
                         if pv_res.get("cart") is not None:
                             yield _format_sse("cart_update", {"cart": pv_res["cart"]})
-                        final_text = _format_preview_reply(pv_res)
+                        final_text = _format_preview_reply(pv_res, hinglish=user_is_hinglish)
                     else:
-                        final_text = (
-                            pv_res.get("message")
-                            or "I couldn't prepare the order preview due to your active restrictions."
-                        )
+                        final_text = _humanize_tool_error(pv_res, hinglish=user_is_hinglish)
 
                 # Fast Path 3: Unclear "yes" after numbered suggestions (never order or clear cart)
                 elif (
@@ -2018,11 +2152,18 @@ async def run_genie_turn_sse(
                     nums = " or ".join(str(i) for i in range(1, opt_count + 1)) if opt_count <= 2 else f"1–{opt_count}"
                     if cart_had_items_before_turn:
                         final_text = (
-                            f"Please pick a number ({nums}) — and let me know if you'd like "
-                            "to replace your cart or keep it."
+                            f"Kripya ek number chuniye ({nums}) aur bataiye ki naya cart banana "
+                            "hai ya purana rakhna hai."
+                            if user_is_hinglish
+                            else f"Which number would you like ({nums}) — and should I replace your "
+                            "current cart or keep it?"
                         )
                     else:
-                        final_text = f"Please pick a number ({nums}) so I can add it and prepare your preview."
+                        final_text = (
+                            f"Kripya ek number chuniye ({nums}) taaki main aapka preview bana sakoon."
+                            if user_is_hinglish
+                            else f"Just pick a number ({nums}) and I'll prepare your preview."
+                        )
 
                 # Fast Path 4: Picking "1", "2", "the second one", "replace with 2", or a dish name
                 elif suggested_options and pending_conf_step == 0:
@@ -2049,10 +2190,14 @@ async def run_genie_turn_sse(
                             )
                             cur_rest = cart_summary.restaurant_name or cart_summary.restaurant_id
                             final_text = (
-                                f"Your cart currently has {cur_items} from {cur_rest}. "
-                                f"Would you like to replace your cart with {chosen['name']} "
+                                f"Aapke cart mein abhi {cur_items} ({cur_rest}) hai. "
+                                f"Kya main ise {chosen['name']} (₹{chosen['price']}, "
+                                f"{chosen['restaurant_name']}) se replace kar doon, ya purana cart rakhoon?"
+                                if user_is_hinglish
+                                else f"Your cart currently has {cur_items} from {cur_rest}. "
+                                f"Would you like to replace it with {chosen['name']} "
                                 f"(₹{chosen['price']}) from {chosen['restaurant_name']}, "
-                                "or keep your current cart?"
+                                "or keep what you have?"
                             )
                         else:
                             add_args = _merge_restrictions_into_args(
@@ -2083,10 +2228,7 @@ async def run_genie_turn_sse(
                             yield _format_sse("tool_result", add_entry)
 
                             if not add_res.get("ok"):
-                                final_text = (
-                                    add_res.get("message")
-                                    or "I couldn't add that dish because of your active safety or cart rules."
-                                )
+                                final_text = _humanize_tool_error(add_res, hinglish=user_is_hinglish)
                             else:
                                 pending_conf_id = None
                                 pending_conf_step = 0
@@ -2118,20 +2260,20 @@ async def run_genie_turn_sse(
                                     pending_budget_override = False
                                     if pv_res.get("cart") is not None:
                                         yield _format_sse("cart_update", {"cart": pv_res["cart"]})
-                                    final_text = _format_preview_reply(pv_res)
+                                    final_text = _format_preview_reply(
+                                        pv_res, hinglish=user_is_hinglish
+                                    )
                                 elif (
                                     pv_res.get("error_code") == "BUDGET_EXCEEDED"
                                     and pv_res.get("exceeds_profile_budget")
                                 ):
                                     pending_budget_override = True
-                                    final_text = (
-                                        f"{pv_res.get('message')} Would you like to override "
-                                        "your default budget?"
+                                    final_text = _humanize_tool_error(
+                                        pv_res, hinglish=user_is_hinglish
                                     )
                                 else:
-                                    final_text = (
-                                        pv_res.get("message")
-                                        or "I added the dish, but couldn't preview the order due to your limits."
+                                    final_text = _humanize_tool_error(
+                                        pv_res, hinglish=user_is_hinglish
                                     )
 
                 # Fast Path 5: Follow-ups like "suggest it" / "show the menu" using previous search
@@ -3147,6 +3289,11 @@ async def run_genie_turn_sse(
                 requested_dish=requested_dish,
                 unsupported_allergens=active_unsupported_allergens,
             )
+
+    # Ensure no internal API parameters or technical instructions leak into conversational replies.
+    sanitized_final = _sanitize_conversational_reply(final_text)
+    if sanitized_final:
+        final_text = sanitized_final
 
     # Stream final assistant text in readable chunks for responsive UI rendering.
     chunk_size = 24

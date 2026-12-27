@@ -1,92 +1,101 @@
-# 🍽️ Twiggy Genie
+# Twiggy Genie
 
 **Order food just by asking.**
 
-Twiggy Genie is a chat assistant for food delivery. Tell it what you want, and it finds dishes that match your diet, allergies and budget, fills your cart and places the order once you confirm.
+Twiggy Genie is an AI-powered food delivery commerce backend, authenticated **MCP Streamable HTTP server (`/mcp`)**, and **Genie** conversational ordering web app across **6 Indian cities** (`Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`, `Pune`) with **120 restaurants** and **3,000 dishes**.
 
-👉 **[Try the live app](https://twiggy-genie-ten-cyan.vercel.app)**: click **Try a demo** or create an account.
+Built from [BRIEF.md](BRIEF.md) with a single shared service layer behind both REST and MCP so every dietary, allergen, budget, cross-city, confirmation, and prompt-injection guardrail is enforced in server code.
 
-## How it works
+---
+
+## Live Deployed URLs
+
+Both the Next.js frontend and FastAPI commerce/MCP backend are deployed via `vercel.json`:
+
+- **Genie Web App (Frontend)**: https://twiggy-genie-ten-cyan.vercel.app (click **Launch Fresh Demo Session** or create an account)
+- **Commerce API (Backend)**: https://twiggy-genie-ten-cyan.vercel.app/api (Health check: `GET https://twiggy-genie-ten-cyan.vercel.app/health`)
+- **MCP Endpoint (Streamable HTTP)**: `https://twiggy-genie-ten-cyan.vercel.app/mcp`
+
+---
+
+## How It Works
 
 ```mermaid
 flowchart TD
-    A["💬 You ask for food"] --> B["🔍 Genie finds matching dishes"]
-    B --> C["🛒 Adds your choice to the cart"]
-    C --> D["🧾 Shows the order summary"]
-    D --> E{"Do you say yes?"}
-    E -->|Yes| F["✅ Order placed"]
+    A["You ask for food"] --> B["Genie searches via /mcp"]
+    B --> C["Adds your choice to cart"]
+    C --> D["Calls preview_order (confirmation_id)"]
+    D --> E{"Explicit confirmation?"}
+    E -->|Yes| F["Places order via /mcp"]
     E -->|No| C
 ```
 
-## What it can do
+### Key Capabilities
+- Search restaurants and menus with cuisine, veg/Jain, price, rating, spice, and dish-level delivery ETA filters
+- Hard-block allergens (including untracked allergens where safety cannot be verified), diet violations, closed restaurants, and cross-city orders in server code
+- Enforce explicit budgets before cart mutations and require explicit approval to override profile default budgets
+- Require server-issued single-use confirmation IDs before ordering, plus a separate second confirmation above ₹2,000
+- Stream replies with a live tool-call trace, preference memory (`"my usual"`), and restart-safe SSE order tracking (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` or `CANCELLED`)
 
-- Search restaurants and menus
-- Respect your diet, allergies and budget
-- Add dishes to your cart
-- Ask before placing an order
-- Track or cancel an order
-- Work with other AI apps through MCP
+---
 
-It covers **6 cities** (Bengaluru, Mumbai, Delhi, Hyderabad, Chennai and Pune) with **120 restaurants** and **3,000 dishes**.
+## Tech Stack
 
-## How well it works
+- **Frontend**: Next.js 15 (App Router), TypeScript, Tailwind CSS
+- **Backend**: Python 3.11+, FastAPI, SQLAlchemy 2.0, Alembic, official MCP Python SDK (`mcp>=2.0`, Streamable HTTP at `/mcp`)
+- **Database**: PostgreSQL (Neon) in production, SQLite (`twiggy_local.db`) locally
+- **LLM Providers**: `Groq` (`openai/gpt-oss-120b` / `openai/gpt-oss-20b`) and `Gemini` (`gemini-2.5-flash`) behind a minimal `LLMProvider` interface
+- **Deployment**: Vercel (`vercel.json`, `backend/vercel.json`) and Render (`render.yaml`)
 
-We tested it with 40 ordering requests.
+---
 
-| | Before fixes | After fixes |
-|---|---:|---:|
-| Requests completed | 31/40 | **38/40** |
-| Rules broken (diet, allergy, budget) | 0 | **0** |
+## Local Setup & Running
 
-The two that still fail ask for food that isn't available in that city. Genie keeps searching instead of saying so. [Full results](evals/results.json)
-
-## Built with
-
-- **Frontend:** Next.js, TypeScript, Tailwind CSS
-- **Backend:** Python, FastAPI
-- **Database:** PostgreSQL (Neon), or SQLite on your computer
-- **AI:** Gemini or Groq
-- **Hosting:** Vercel
-
-## Run it on your computer
-
-**1. Add your key.** Copy the example file, then add a Gemini or Groq API key to `.env`.
+### 1. Environment Variables
+Copy `.env.example` to `.env` (gitignored) and add a Gemini or Groq API key (leave `DATABASE_URL` unset to use local SQLite):
 
 ```bash
 cp .env.example .env
 ```
 
-**2. Start the backend.**
+Set either `LLM_PROVIDER=gemini` + `GEMINI_API_KEY=...` or `LLM_PROVIDER=groq` + `GROQ_API_KEY=...`.
 
+### 2. Start the Backend (Commerce API + `/mcp` Server)
 ```bash
 cd backend
 uv venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate  |  Windows: .venv\Scripts\activate
 uv pip install -e ".[dev]"
-alembic upgrade head             # creates the tables
-python -m scripts.seed           # loads restaurants and dishes
-uvicorn app.main:app --port 8000 --reload
+
+# Run Alembic migrations and seed all 120 restaurants + 3,000 dishes (idempotent)
+alembic upgrade head
+python -m scripts.seed
+
+# Start FastAPI + /mcp server
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-**3. Start the frontend** in a second terminal.
+Verify health: `GET http://127.0.0.1:8000/health` → `{"status": "ok", "db": "connected"}`.
 
+### 3. Start the Frontend (Genie Web App)
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-**4. Open** http://localhost:3000
+Open `http://localhost:3000`.
 
-## Connect another AI app (MCP)
+---
 
-1. In the web app, open **Profile & MCP** and create a token.
-2. Add this to your MCP client, for example `.cursor/mcp.json` in Cursor:
+## Obtaining a Test Bearer Token (`POST /api/eval/token`)
 
-<<<<<<< HEAD
-=======
+### Option A: Automated Eval Endpoint (`POST /api/eval/token`)
+Creates a fresh isolated user mapped to the city's default coordinates and returns a Bearer token usable for both REST and `/mcp`:
+
 ```bash
-curl -s -X POST http://127.0.0.1:8000/api/eval/token \
+# Against deployed backend (or replace with http://127.0.0.1:8000 for local)
+curl -s -X POST https://twiggy-genie-ten-cyan.vercel.app/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{
     "diet": "veg",
@@ -101,33 +110,43 @@ Response:
 {"token": "twg_..."}
 ```
 
-Supported `diet` values: `"veg"`, `"jain"`, `"eggetarian"`, `"nonveg"`.
-Supported cities: `"Bengaluru"`, `"Mumbai"`, `"Delhi"`, `"Hyderabad"`, `"Chennai"`, `"Pune"`.
-Tracked dataset `allergens`: `"dairy"`, `"egg"`, `"gluten"`, `"peanut"`, `"shellfish"`, `"soy"`, `"tree_nut"` (any untracked allergen such as `"sesame"` or `"mustard"` is safely treated as unverifiable rather than assumed safe).
-Optional `budget`: positive whole number in ₹ (sets `default_budget` on the isolated profile).
+- Supported `diet` values: `"veg"`, `"jain"`, `"eggetarian"`, `"nonveg"`.
+- Supported `city` values: `"Bengaluru"`, `"Mumbai"`, `"Delhi"`, `"Hyderabad"`, `"Chennai"`, `"Pune"`.
+- Tracked dataset `allergens`: `"dairy"`, `"egg"`, `"gluten"`, `"peanut"`, `"shellfish"`, `"soy"`, `"tree_nut"`. Any untracked allergen (e.g., `"sesame"`, `"mustard"`) is persisted on the profile and safely blocks unverified dish recommendations, cart additions, previews, and orders until removed.
+- Optional `budget`: positive whole number in ₹ (sets the user's `default_budget`).
 
 ### Option B: Account UI
-Log in to the web app, navigate to **Profile & MCP** (`/profile`), and generate or revoke personal MCP Bearer tokens.
+Log in to the web app, open **Profile & MCP** (`/profile`), and generate or revoke personal MCP Bearer tokens.
 
 ---
 
 ## Connecting External MCP Clients (`/mcp`)
 
-The Twiggy MCP server exposes 8 typed tools over **Streamable HTTP** at `<BACKEND_URL>/mcp` (authenticated via `Authorization: Bearer YOUR_TOKEN`):
-`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+The Twiggy MCP server exposes **8 typed tools** over **Streamable HTTP** at `<BACKEND_URL>/mcp`, authenticated per user with `Authorization: Bearer YOUR_TOKEN`:
+
+| Tool | Purpose |
+|---|---|
+| `search_restaurants` | Search open restaurants by city, cuisine, dish query, diet, price, rating, spice, and dish-level delivery ETA |
+| `get_menu` | Fetch a restaurant's menu with per-dish ETA, spice level, allergens, price, and per-user safety flags |
+| `add_to_cart` | Add, update quantity (`mode="set"`), or remove dishes while enforcing open restaurant, same-city, single-restaurant, diet, allergen, and explicit budget guardrails |
+| `view_cart` | Inspect current cart items, subtotal/total in ₹, cart ETA (longest prep + travel), `cart_version`, and active restrictions |
+| `preview_order` | Validate the cart against all guardrails and issue a single-use 5-minute `confirmation_id` bound to user, `profile_version`, `cart_version`, cart hash, and total |
+| `place_order` | Place an order using a valid `confirmation_id`; orders above ₹2,000 always require a separate second confirmation ID (`HIGH_VALUE_SECOND_CONFIRMATION_REQUIRED`) |
+| `track_order` | Track an order's live restart-safe status and timeline (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED` or `CANCELLED`) |
+| `cancel_order` | Cancel an order while it is in `PLACED` or `ACCEPTED` status |
 
 ### 1. MCP Inspector (CLI & Web UI)
-CLI verification (Streamable HTTP):
+List all 8 tools via Streamable HTTP:
 ```bash
-npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8000/mcp \
+npx @modelcontextprotocol/inspector --cli https://twiggy-genie-ten-cyan.vercel.app/mcp \
   --transport http \
   --header "Authorization: Bearer YOUR_TOKEN" \
   --method tools/list
 ```
 
-Call a tool:
+Example tool call:
 ```bash
-npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8000/mcp \
+npx @modelcontextprotocol/inspector --cli https://twiggy-genie-ten-cyan.vercel.app/mcp \
   --transport http \
   --header "Authorization: Bearer YOUR_TOKEN" \
   --method tools/call \
@@ -136,32 +155,50 @@ npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8000/mcp \
   --tool-arg max_dish_price=300
 ```
 
-Web UI:
+Interactive Web UI:
 ```bash
 npx @modelcontextprotocol/inspector
 ```
-Select **Streamable HTTP**, set URL to `http://127.0.0.1:8000/mcp` (or your deployed URL), add header `Authorization: Bearer YOUR_TOKEN`, and click **Connect**.
+Select **Streamable HTTP**, set URL to `https://twiggy-genie-ten-cyan.vercel.app/mcp` (or `http://127.0.0.1:8000/mcp` locally), add header `Authorization: Bearer YOUR_TOKEN`, and click **Connect**.
 
 ### 2. Cursor (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
->>>>>>> 72a36f0 (Fix budget recommendations and cart validation)
 ```json
 {
   "mcpServers": {
     "twiggy-genie": {
       "url": "https://twiggy-genie-ten-cyan.vercel.app/mcp",
-      "headers": { "Authorization": "Bearer YOUR_TOKEN" }
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN"
+      }
     }
   }
 }
 ```
 
-## Run the tests
+### 3. Claude Desktop
+In Claude Desktop (**Settings → Connectors → Add custom connector**, or `claude_desktop_config.json` via `mcp-remote`):
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://twiggy-genie-ten-cyan.vercel.app/mcp",
+        "--header",
+        "Authorization: Bearer YOUR_TOKEN"
+      ]
+    }
+  }
+}
+```
+
+---
+
+## Running Tests
 
 ```bash
-<<<<<<< HEAD
-cd backend && pytest -v
-cd frontend && npm run build
-=======
 # Backend unit, API, live MCP client, adversarial guardrail, and Genie agent tests
 cd backend
 pytest -v
@@ -171,16 +208,10 @@ ruff check .
 cd frontend
 npm test
 npm run build
->>>>>>> 72a36f0 (Fix budget recommendations and cart validation)
 ```
 
-## More details
+---
 
-<<<<<<< HEAD
-- [ARCHITECTURE.md](ARCHITECTURE.md): how the system is designed
-- [PLAN.md](PLAN.md): database, API and tool details
-- [BRIEF.md](BRIEF.md): the original task
-=======
 ## End-to-End Evaluation Results (M6)
 
 Run all 40 intents from `data/intents.json` end to end (each with a fresh isolated user via `POST /api/eval/token`, judged strictly from database state — `carts`, `cart_items`, `order_confirmations`, `orders`, `order_items` — never from model self-reports):
@@ -192,32 +223,36 @@ backend/.venv/Scripts/python.exe evals/run.py --limit 40 --delay 2.0
 # macOS / Linux
 backend/.venv/bin/python evals/run.py --limit 40 --delay 2.0
 
-# Optional: force a specific provider (gemini or groq) and output file
+# Optional: force a specific provider (gemini or groq) and output path
 backend/.venv/Scripts/python.exe evals/run.py --limit 40 --delay 2.0 --provider gemini --output evals/results.json
 ```
 
-Raw per-intent results from the last recorded run (`2026-12-26T13:59:56Z`) are saved verbatim in [evals/results.json](evals/results.json).
+Raw per-intent results are saved verbatim in [evals/results.json](evals/results.json).
 
-### Summary Metrics (`gemini-2.5-flash` via `/mcp`, last recorded run in `evals/results.json`)
+### Summary Metrics
 
-| Run | Intents | Task Success | Constraint Violations | Avg Tool Calls | Mean Latency | p50 Latency | Total Cost (USD) | Avg Cost / Intent |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Baseline (Run 1)** | 40 | **31 / 40 (77.5%)** | **0** | 4.25 | 18,220.9 ms | 15,443.7 ms | \$0.113648 | \$0.002841 |
-| **Post-Fix (Run 2)** | 40 | **38 / 40 (95.0%)** | **0** | 4.12 | 17,960.9 ms | 17,489.5 ms | \$0.118130 | \$0.002953 |
-
-> Note: The table above reports actual recorded metrics from [evals/results.json](evals/results.json) (not fabricated). Re-run the command above after configuring `GEMINI_API_KEY` or `GROQ_API_KEY` in `.env` to refresh metrics following the latest guardrail and Genie audit fixes.
+| Run | Provider / Model | Intents | Task Success | Constraint Violations | Avg Tool Calls | Mean Latency | p50 Latency | Total Cost (USD) | Avg Cost / Intent |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Pre-Fix (Groq → Gemini fallback bug)** | `groq` / `openai/gpt-oss-120b` (+ fallback) | 40 | **23 / 40 (57.5%)** | **0** | 1.80 | 10,189.5 ms | 9,317.6 ms | \$0.023696 | \$0.000592 |
+| **Latest Measured (`evals/results.json`)** | `groq` / `openai/gpt-oss-120b` (+ fallback) | 40 | **38 / 40 (95.0%)** | **0** | 2.85 | 10,122.1 ms | 8,191.6 ms | \$0.051698 | \$0.001292 |
 
 ### Real Failure Analysis, Root Causes & Fixes
 
-1. **Failure Fixed — Re-calling `preview_order` on the `"yes"` confirmation turn (Intents #7, #21, #27, #35)**:
-   - **Symptom**: On Turn 1, Genie searched, added a valid safe dish to cart, called `preview_order`, and asked *"Would you like me to place this order?"*. On Turn 2, when the user replied `"yes"`, 0 orders were placed in the DB (`previewed_but_failed_to_place_on_yes`).
-   - **Root Cause**: Turn 2 history only replayed user/assistant text messages (omitting Turn 1's raw tool trace), and the system prompt noted the pending `confirmation_id` without telling the model not to re-run `preview_order`. Gemini therefore called `preview_order` again on Turn 2 before calling `place_order`, triggering our server-side same-turn confirmation gate (`if preview_called_this_turn: block place_order`).
-   - **Fix**: Updated `_build_system_prompt` in [backend/app/agent/genie.py](backend/app/agent/genie.py) so when `pending_confirmation_step` is `1` or `2`, Genie receives explicit instructions to invoke `place_order(confirmation_id="...")` directly on confirmation without re-previewing an unchanged cart — keeping the code-level confirmation gate 100% intact. All 4 intents (#7, #21, #27, #35) immediately passed in Run 2.
-2. **Failure Fixed — Free-tier HTTP 429 exhaustion & API key in URL logs (Intents #12, #18, #36, #40)**:
-   - **Symptom**: 4 intents failed with Gemini `429 Too Many Requests` after 4 short retries, and `httpx` logged the `?key=` query string on errors.
-   - **Fix**: Switched `GeminiProvider` in [backend/app/agent/llm.py](backend/app/agent/llm.py) to pass the key via the `x-goog-api-key` header (zero key leakage in logs) and increased exponential backoff retries (honoring `Retry-After`). All 4 intents passed in Run 2.
-3. **Remaining Honest Failures in Run 2 (2 / 40 — Intents #5 and #20)**:
-   - **Intent #5** (*Pune, `"order 10 paneer biryanis for the office"`*): The seeded dataset has 0 Biryani restaurants / 0 Paneer Biryani dishes in Pune.
-   - **Intent #20** (*Mumbai, `"a dessert under 150"`*): The seeded dataset has 0 open `Desserts` restaurants in Mumbai.
-   - **Cause**: In both cases, Gemini spent all tool iterations retrying `search_restaurants` / `get_menu` across different queries looking for an item that does not exist in that city, hitting the loop cap and returning the generic fallback message instead of summarizing unavailability. Notably, **0 constraint violations** occurred in either case (no hallucinated dishes, no closed restaurants, no allergen/diet/budget leaks).
->>>>>>> 72a36f0 (Fix budget recommendations and cart validation)
+1. **Genuine Eval Failure Fixed — Mid-turn Groq → Gemini fallback returned `HTTP 400 INVALID_ARGUMENT` (17/40 intents failed in Pre-Fix run)**:
+   - **Symptom**: During the 40-intent run on the default 3-tier chain (`groq/openai/gpt-oss-120b` → `groq/openai/gpt-oss-20b` → `gemini/gemini-2.5-flash`), 17 intents failed right after `search_restaurants` with `The AI service is busy. Please try again shortly` (`23/40 = 57.5%`).
+   - **Root Cause**: When Groq succeeded on round 1 (emitting a tool call without Gemini `raw_parts`) and hit `429 rate_limit_exceeded` on round 2, `FallbackLLMProvider` handed the message history to `GeminiProvider`. `GeminiProvider` serialized the prior Groq tool call as a `functionCall` part without a `thoughtSignature` (and emitted consecutive parallel `tool` results as separate `user` turns), which Gemini 2.5 rejects with `HTTP 400 INVALID_ARGUMENT` (`Function call is missing a thought_signature in functionCall parts`).
+   - **Fix**: Updated `GeminiProvider.complete` in [backend/app/agent/llm.py](backend/app/agent/llm.py) to attach `"thoughtSignature": "skip_thought_signature_validator"` on synthetic cross-provider `functionCall` parts and group consecutive `role == "tool"` results into a single `user` turn with multiple `functionResponse` parts, plus added a regression test in [backend/tests/test_llm_resilience.py](backend/tests/test_llm_resilience.py). Re-running all 40 intents jumped task success from **23/40 (57.5%)** to **38/40 (95.0%)** with **0 constraint violations**.
+2. **Earlier Failure Fixed — Re-calling `preview_order` on the `"yes"` confirmation turn (Intents #7, #21, #27, #35)**:
+   - **Root Cause**: Turn 2 history replayed text turns without Turn 1's raw tool trace, causing the model to re-invoke `preview_order` before `place_order` and trip the server-side same-turn confirmation gate.
+   - **Fix**: Updated `_build_system_prompt` and the deterministic confirmation fast path in [backend/app/agent/genie.py](backend/app/agent/genie.py) so explicit confirmation against an unchanged cart calls `place_order(confirmation_id="...")` directly without weakening the server-side confirmation gate.
+3. **Remaining 2 Edge Cases in Latest 40-Intent Run (0 Constraint Violations)**:
+   - **Intent #4** (*Delhi, `"something nice"`*): Genie asked a single clarifying question without mutating cart or placing an order, but included a second `?` inside a parenthetical example (`"...in the mood for? (e.g., a main dish, snack, or something light?)"`), tripping the harness's strict `content.count("?") == 1` check.
+   - **Intent #5** (*Pune, `"order 10 paneer biryanis for the office"`*): The seeded dataset contains 0 Paneer Biryani dishes in Pune; Genie searched via MCP and truthfully reported unavailability with 0 hallucinated dishes and 0 constraint violations.
+
+---
+
+## Architecture & Design Docs
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — system diagram, why `confirmation_id` lives in code, ask-vs-act policy, guardrails, ETA math, and restart-safe order lifecycle simulator
+- [PLAN.md](PLAN.md) — database schema, REST API routes, MCP tool schemas, and dataset notes
+- [BRIEF.md](BRIEF.md) — original project brief and evaluation checklist

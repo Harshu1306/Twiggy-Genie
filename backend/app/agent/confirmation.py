@@ -45,8 +45,11 @@ _AFFIRMATIVE_PATTERNS = (
     rf"^place\s+(?:it|this|the\s+order|my\s+order|order){_POLITE_SUFFIX}[.!]*$",
     rf"^order\s+(?:it|this|kar\s*do|kardo|bhej\s*do|bhejdo){_POLITE_SUFFIX}[.!]*$",
     rf"^(?:kar\s*do|kardo|bhej\s*do|bhejdo){_POLITE_SUFFIX}[.!]*$",
-    rf"^go\s+ahead(?:\s+(?:and\s+)?(?:place(?:\s+(?:it|this|the\s+order|my\s+order|order))?|"
-    rf"order(?:\s+(?:it|this))?|confirm(?:\s+(?:it|this|the\s+order|my\s+order|order))?|proceed))?{_POLITE_SUFFIX}[.!]*$",
+    (
+        rf"^go\s+ahead(?:\s+(?:and\s+)?(?:place(?:\s+(?:it|this|the\s+order|my\s+order|order))?|"
+        rf"order(?:\s+(?:it|this))?|confirm(?:\s+(?:it|this|the\s+order|my\s+order|order))?|"
+        rf"proceed))?{_POLITE_SUFFIX}[.!]*$"
+    ),
     rf"^proceed(?:\s+(?:to\s+order|with\s+(?:the\s+|my\s+)?order))?{_POLITE_SUFFIX}[.!]*$",
 )
 
@@ -366,9 +369,12 @@ def _extract_additional_allergens(text: str) -> list[str]:
     normalized: list[str] = []
     for raw in candidates:
         canon = canonicalize_allergen(raw)
-        if canon and canon not in _ALLERGEN_STOPWORDS:
-            if canon in DATASET_ALLERGENS or canon not in _NON_ALLERGEN_FREE_TERMS:
-                normalized.append(canon)
+        if (
+            canon
+            and canon not in _ALLERGEN_STOPWORDS
+            and (canon in DATASET_ALLERGENS or canon not in _NON_ALLERGEN_FREE_TERMS)
+        ):
+            normalized.append(canon)
     return normalized
 
 
@@ -525,8 +531,10 @@ _CART_REPLACE_PATTERNS = (
     r"\breplace(?:\s+(?:the\s+|my\s+)?cart|\s+it|\s+them|\s+with)?\b",
     r"\bclear\s+(?:the\s+|my\s+)?cart\b",
     r"\bempty\s+(?:the\s+|my\s+)?cart\b",
-    r"\b(?:start\s+fresh|fresh\s+cart|new\s+cart|overwrite(?:\s+the\s+cart)?|"
-    r"discard(?:\s+(?:the\s+|my\s+)?cart)?)\b",
+    (
+        r"\b(?:start\s+fresh|fresh\s+cart|new\s+cart|overwrite(?:\s+the\s+cart)?|"
+        r"discard(?:\s+(?:the\s+|my\s+)?cart)?)\b"
+    ),
     r"\bswitch\s+(?:restaurants?|cart|to)\b",
     r"\bswap\s+(?:the\s+|my\s+)?cart\b",
     r"\binstead\s+of\s+(?:the\s+|my\s+)?cart\b",
@@ -563,8 +571,10 @@ def parse_option_index(text: str) -> int | None:
         r"^\s*#?\s*([1-9])\s*[.)]?\s*$",
         r"\b(?:option|choice|number|no\.?|#)\s*([1-9])\b",
         r"\b([1-9])\s*(?:number|wala|waala)\b",
-        r"\b(?:pick|choose|want|get|go\s+with|take|add|order|mangwa\s*do|le\s*lo|"
-        r"replace(?:\s+(?:the\s+|my\s+)?cart)?\s+with)\s+#?([1-9])\b",
+        (
+            r"\b(?:pick|choose|want|get|go\s+with|take|add|order|mangwa\s*do|le\s*lo|"
+            r"replace(?:\s+(?:the\s+|my\s+)?cart)?\s+with)\s+#?([1-9])\b"
+        ),
         r"^\s*#?([1-9])\s*[,;:\-]\s*(?:replace|add|please)\b",
     ):
         m = re.search(pat, cleaned)
@@ -605,10 +615,14 @@ def is_cart_replace_confirmation(text: str) -> bool:
 
 
 _FOLLOWUP_SUGGEST_PATTERNS = (
-    r"^(?:yes,?\s*)?(?:please\s+)?suggest\s+(?:it|them|one|some|options?|dishes?|me\s+some)"
-    r"(?:\s+(?:from\s+(?:it|there|them)|options?|dishes?|please))?[.!?]*$",
-    r"^(?:yes,?\s*)?(?:please\s+)?show\s+(?:it|them|me|the\s+menu|menu|dishes?|options?)"
-    r"(?:\s+(?:please))?[.!?]*$",
+    (
+        r"^(?:yes,?\s*)?(?:please\s+)?suggest\s+(?:it|them|one|some|options?|dishes?|me\s+some)"
+        r"(?:\s+(?:from\s+(?:it|there|them)|options?|dishes?|please))?[.!?]*$"
+    ),
+    (
+        r"^(?:yes,?\s*)?(?:please\s+)?show\s+(?:it|them|me|the\s+menu|menu|dishes?|options?)"
+        r"(?:\s+(?:please))?[.!?]*$"
+    ),
     r"^(?:yes,?\s*)?(?:see|check|open|get)\s+(?:the\s+)?menu(?:\s+please)?[.!?]*$",
     r"^what\s+(?:do\s+they|does\s+it)\s+have\b",
     r"^what(?:'s|s|\s+is)\s+on\s+(?:the\s+)?menu\b",

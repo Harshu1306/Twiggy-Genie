@@ -198,10 +198,12 @@ def add_to_cart(
         existing_items and cart.restaurant_id and cart.restaurant_id != dish.restaurant_id
     )
     if switching_restaurant and not replace_cart:
+        existing_rest = session.get(Restaurant, cart.restaurant_id) if cart.restaurant_id else None
+        existing_rest_name = existing_rest.name if existing_rest is not None else "another restaurant"
         raise ServiceError(
             "CART_RESTAURANT_CONFLICT",
-            f"Your cart already has items from restaurant '{cart.restaurant_id}'. "
-            f"Clear your cart or pass replace_cart=True to switch to '{dish.restaurant_id}'.",
+            f"Your cart already has items from {existing_rest_name}. "
+            f"Would you like to replace your cart with items from {restaurant.name} instead?",
             http_status=409,
         )
 

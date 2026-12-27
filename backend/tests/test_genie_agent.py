@@ -2406,5 +2406,77 @@ async def test_genie_unsupported_allergen_never_claims_safety(
         set_llm_provider_override(None)
 
 
+@pytest.mark.asyncio
+async def test_genie_blocks_profile_persisted_unsupported_allergen_until_removed(
+    live_server_url: str,  # noqa: F811
+) -> None:
+    """Regression: an unsupported allergen saved via PUT /api/profile persists and blocks
+    Genie chat recommendations/ordering even when the user does not repeat it in chat."""
+    scripted = ScriptedLLMProvider(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="pa1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "open_only": True},
+                    )
+                ],
+                model="mock",
+            ),
+            LLMResponse(
+                text="Try 1. Mysore Masala Dosa — Chaat Hub 1, ₹343, ~20 min ETA, spice 4/5",
+                model="mock",
+            ),
+        ]
+    )
+    set_llm_provider_override(scripted)
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            tok = (
+                await http.post(
+                    f"{live_server_url}/api/eval/token",
+                    json={"diet": "veg", "allergens": [], "city": "Bengaluru"},
+                )
+            ).json()["token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            # Save unsupported allergen "sesame" through profile editor
+            upd = await http.put(
+                f"{live_server_url}/api/profile",
+                json={"allergens": [], "allergen_text": "sesame"},
+                headers=headers,
+            )
+            assert upd.status_code == 200
+            assert upd.json()["allergens"] == ["sesame"]
+
+            sess_id = (
+                await http.post(f"{live_server_url}/api/chat/sessions", json={}, headers=headers)
+            ).json()["id"]
+
+            # User asks for dinner WITHOUT repeating "sesame" in the message
+            r = await http.post(
+                f"{live_server_url}/api/chat/sessions/{sess_id}/messages",
+                json={"content": "Suggest a safe veg dinner"},
+                headers=headers,
+            )
+            assert r.status_code == 200
+            ev = _parse_sse(r.text)
+            tr = [d for e, d in ev if e == "tool_result"]
+            done = next(d for e, d in ev if e == "done")
+
+            assert tr[0]["name"] == "search_restaurants"
+            assert tr[0]["result"]["count"] == 0
+            assert done["suggested_dishes"] == []
+            reply_low = done["content"].lower()
+            assert "sesame" in reply_low
+            assert "cannot verify" in reply_low or "untracked" in reply_low
+            assert "mysore masala dosa" not in reply_low
+            assert (await http.get(f"{live_server_url}/api/orders", headers=headers)).json() == []
+    finally:
+        set_llm_provider_override(None)
+
+
 
 

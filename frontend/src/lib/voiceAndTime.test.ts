@@ -3,11 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
-  formatSpokenReplyText,
+  formatVoiceRecognitionError,
   getTimeBasedSuggestion,
   HINGLISH_EXAMPLE_CHIP,
+  isLowConfidenceVoiceResult,
   isSpeechRecognitionSupported,
-  isSpeechSynthesisSupported,
   mergeTranscriptIntoInput,
 } from "./voiceAndTime.ts";
 
@@ -32,7 +32,7 @@ test("getTimeBasedSuggestion maps local hours to breakfast, lunch, snacks, and d
   assert.equal(d2.slot, "dinner");
 });
 
-test("voice support detection and transcript/speech helpers behave safely", () => {
+test("speech-to-text browser support and transcript helpers behave safely", () => {
   assert.equal(isSpeechRecognitionSupported({}), false);
   assert.equal(
     isSpeechRecognitionSupported({ webkitSpeechRecognition: function () {} }),
@@ -43,19 +43,6 @@ test("voice support detection and transcript/speech helpers behave safely", () =
     true
   );
 
-  assert.equal(isSpeechSynthesisSupported({}), false);
-  assert.equal(
-    isSpeechSynthesisSupported({
-      speechSynthesis: {},
-      SpeechSynthesisUtterance: function () {},
-    }),
-    true
-  );
-
-  assert.equal(
-    formatSpokenReplyText("**Millet Khichdi** — `₹190`\nWhich one would you like?"),
-    "Millet Khichdi — ₹190 Which one would you like?"
-  );
   assert.equal(
     mergeTranscriptIntoInput("", "  kuch   teekha  300 ke andar "),
     "kuch teekha 300 ke andar"
@@ -66,20 +53,38 @@ test("voice support detection and transcript/speech helpers behave safely", () =
   );
 });
 
-test("ChatPanel exposes mic beside Send, speaker toggle, Hinglish chip/label, and local-time chip without auto-sending voice", () => {
+test("ChatPanel keeps Web Speech API speech-to-text and completely removes TTS playback", () => {
   const src = fs.readFileSync(
     path.resolve("src/components/ChatPanel.tsx"),
     "utf8"
   );
-  // 1. Voice input & spoken replies
+  const apiSrc = fs.readFileSync(path.resolve("src/lib/api.ts"), "utf8");
+
+  // 1. All TTS (ElevenLabs and browser speechSynthesis) and speaker UI controls removed
+  assert.ok(!src.includes("speechSynthesis"));
+  assert.ok(!src.includes("SpeechSynthesisUtterance"));
+  assert.ok(!src.includes("fetchTtsAudioStream"));
+  assert.ok(!src.includes("getTtsStatus"));
+  assert.ok(!src.includes("playStreamedMpeg"));
+  assert.ok(!src.includes("MediaSource"));
+  assert.ok(!src.includes("Volume2"));
+  assert.ok(!src.includes("VolumeX"));
+  assert.ok(!src.includes("Read replies aloud"));
+  assert.ok(!src.includes("Mute spoken replies"));
+  assert.ok(!src.includes("Replay Genie reply aloud"));
+  assert.ok(!src.includes("AI-generated voice"));
+  assert.ok(!src.includes("ELEVENLABS"));
+  assert.ok(!apiSrc.includes("/api/tts"));
+  assert.ok(!apiSrc.includes("fetchTtsAudioStream"));
+  assert.ok(!apiSrc.includes("getTtsStatus"));
+
+  // 2. Speech-to-Text microphone button & review-before-send preserved
   assert.ok(src.includes("Start voice input"));
   assert.ok(src.includes("Stop voice input"));
   assert.ok(src.includes("Voice input is not supported in this browser"));
-  assert.ok(src.includes("Spoken replies are not supported in this browser"));
-  assert.ok(src.includes("Read replies aloud"));
-  assert.ok(src.includes("Mute spoken replies"));
   assert.ok(src.includes("setInput(heard)"));
-  // Ensure onresult never auto-sends voice input before user inspects it
+
+  // Ensure onresult never auto-sends voice input before user reviews/edits it
   const onResultStart = src.indexOf("recognition.onresult");
   const onErrorStart = src.indexOf("recognition.onerror");
   assert.ok(onResultStart > 0 && onErrorStart > onResultStart);
@@ -87,16 +92,31 @@ test("ChatPanel exposes mic beside Send, speaker toggle, Hinglish chip/label, an
   assert.ok(!onResultBody.includes("submit("));
   assert.ok(!onResultBody.includes("onSend("));
 
-  // 2. Hinglish label + example chip
+  // 3. Hinglish label + example chip + time-based chip preserved
   assert.ok(src.includes("Hinglish supported"));
   assert.ok(src.includes("HINGLISH_EXAMPLE_CHIP"));
-
-  // 3. Time-based suggestion chip
   assert.ok(src.includes("getTimeBasedSuggestion"));
   assert.ok(src.includes("timeSuggestion.label"));
   assert.ok(src.includes("submit(timeSuggestion.prompt)"));
 
-  // 4. Confirm no group orders or weather added
-  assert.ok(!src.toLowerCase().includes("open-meteo"));
-  assert.ok(!src.toLowerCase().includes("group order"));
+  // 4. STT status indicators preserved
+  assert.ok(src.includes("Listening"));
+  assert.ok(src.includes("Processing"));
+});
+
+test("voice recognition confidence and error helpers handle browser error codes", () => {
+  assert.equal(isLowConfidenceVoiceResult("   "), true);
+  assert.equal(isLowConfidenceVoiceResult("yes", 0.3), true);
+  assert.equal(isLowConfidenceVoiceResult("order masala dosa", 0.92), false);
+  assert.ok(
+    formatVoiceRecognitionError("not-allowed")
+      .toLowerCase()
+      .includes("microphone permission")
+  );
+  assert.ok(
+    formatVoiceRecognitionError("audio-capture")
+      .toLowerCase()
+      .includes("no microphone")
+  );
+  assert.equal(formatVoiceRecognitionError("aborted"), "");
 });

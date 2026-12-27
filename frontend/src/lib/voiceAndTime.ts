@@ -42,7 +42,7 @@ export function getTimeBasedSuggestion(date: Date = new Date()): TimeBasedSugges
 export interface BrowserSpeechRecognitionEvent {
   results: ArrayLike<{
     isFinal?: boolean;
-    0?: { transcript?: string };
+    0?: { transcript?: string; confidence?: number };
   }>;
 }
 
@@ -54,6 +54,7 @@ export interface BrowserSpeechRecognition {
   lang: string;
   interimResults: boolean;
   continuous: boolean;
+  maxAlternatives?: number;
   onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
   onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
   onend: (() => void) | null;
@@ -79,25 +80,36 @@ export function isSpeechRecognitionSupported(
   return getSpeechRecognitionCtor(win) !== null;
 }
 
-export function isSpeechSynthesisSupported(
-  win: unknown = typeof window !== "undefined" ? window : undefined
+export function isLowConfidenceVoiceResult(
+  transcript: string,
+  confidence?: number
 ): boolean {
-  if (!win || typeof win !== "object") return false;
-  const obj = win as Record<string, unknown>;
-  return (
-    typeof obj.speechSynthesis === "object" &&
-    obj.speechSynthesis !== null &&
-    typeof obj.SpeechSynthesisUtterance === "function"
-  );
+  const cleaned = (transcript || "").trim();
+  if (!cleaned || !/[a-z0-9\u0900-\u097F]/i.test(cleaned)) {
+    return true;
+  }
+  if (typeof confidence === "number" && confidence > 0 && confidence < 0.45) {
+    return true;
+  }
+  return false;
 }
 
-export function formatSpokenReplyText(content: string): string {
-  return (content || "")
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/^\s*#+\s*/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
+export function formatVoiceRecognitionError(errorCode?: string): string {
+  switch (errorCode) {
+    case "not-allowed":
+    case "service-not-allowed":
+      return "Microphone permission was denied. Allow mic access in your browser settings to use voice ordering.";
+    case "audio-capture":
+      return "No microphone was detected. Check your microphone connection or type your message.";
+    case "no-speech":
+      return "No speech heard. Tap the mic and speak clearly when ready.";
+    case "network":
+      return "Voice recognition hit a network issue. Please try again or type your message.";
+    case "aborted":
+      return "";
+    default:
+      return "Voice input stopped. Please try again or type instead.";
+  }
 }
 
 export function mergeTranscriptIntoInput(

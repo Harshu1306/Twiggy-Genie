@@ -2,12 +2,17 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { Eye, EyeOff } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { AuthShowcaseLayout } from "@/components/AuthShowcaseLayout";
 import { ApiError, setStoredToken, signup } from "@/lib/api";
 import { CITIES, KNOWN_ALLERGENS, type DietType } from "@/lib/types";
-import { type SignupFieldErrors, validateSignupForm } from "@/lib/validation";
+import {
+  type AuthErrorDisplay,
+  formatAuthError,
+  type SignupFieldErrors,
+  validateSignupForm,
+} from "@/lib/validation";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -21,8 +26,16 @@ export default function SignupPage() {
   const [allergens, setAllergens] = useState<string[]>([]);
   const [defaultBudget, setDefaultBudget] = useState("");
   const [fieldErrors, setFieldErrors] = useState<SignupFieldErrors>({});
-  const [formError, setFormError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<AuthErrorDisplay | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const prefill = new URLSearchParams(window.location.search).get("email");
+    if (prefill && prefill.trim()) {
+      setEmail(prefill.trim());
+    }
+  }, []);
 
   function toggleAllergen(a: string) {
     setAllergens((prev) =>
@@ -32,6 +45,7 @@ export default function SignupPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setFormError(null);
 
     const { errors, parsedBudget } = validateSignupForm({
@@ -60,20 +74,17 @@ export default function SignupPage() {
       setStoredToken(res.token);
       router.push("/");
     } catch (err) {
+      const formatted = formatAuthError(err, "signup");
       if (
         err instanceof ApiError &&
         (err.errorCode === "EMAIL_EXISTS" || err.status === 409)
       ) {
         setFieldErrors((prev) => ({
           ...prev,
-          email:
-            "An account with this email already exists. Try logging in instead.",
+          email: "This email is already registered.",
         }));
-      } else {
-        setFormError(
-          err instanceof Error ? err.message : "Unable to create account."
-        );
       }
+      setFormError(formatted);
     } finally {
       setSubmitting(false);
     }
@@ -338,15 +349,32 @@ export default function SignupPage() {
             role="alert"
             className="rounded-2xl border border-[#B43B2E]/30 bg-[#FCECE9] px-3.5 py-2.5 text-xs font-medium text-[#B43B2E]"
           >
-            {formError}
+            <span>{formError.message}</span>
+            {formError.action === "signin" && (
+              <>
+                {" "}
+                <Link
+                  href={
+                    email.trim()
+                      ? `/login?email=${encodeURIComponent(email.trim())}`
+                      : "/login"
+                  }
+                  className="font-bold text-[#2B2321] underline decoration-[#B43B2E] decoration-2 underline-offset-2 hover:text-[#B43B2E]"
+                >
+                  Please sign in
+                </Link>
+              </>
+            )}
           </div>
         )}
 
         <button
           type="submit"
           disabled={submitting}
-          className="btn-lift w-full rounded-full bg-[#2B2321] py-3 text-sm font-bold text-[#FAF6EE] hover:bg-[#3F3431] disabled:cursor-not-allowed disabled:opacity-50"
+          aria-busy={submitting}
+          className="btn-lift flex w-full items-center justify-center gap-2 rounded-full bg-[#2B2321] py-3 text-sm font-bold text-[#FAF6EE] hover:bg-[#3F3431] disabled:cursor-not-allowed disabled:opacity-50"
         >
+          {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
           {submitting ? "Creating account..." : "Sign up"}
         </button>
       </form>

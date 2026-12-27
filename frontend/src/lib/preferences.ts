@@ -107,8 +107,18 @@ export function parseAllergenInput(
   const seenUnmatched = new Set<string>();
 
   for (const chip of selectedChips) {
-    const mapped = mapAllergenTerm(chip);
-    if (mapped) matchedSet.add(mapped);
+    const trimmed = chip.trim();
+    if (!trimmed) continue;
+    const mapped = mapAllergenTerm(trimmed);
+    if (mapped) {
+      matchedSet.add(mapped);
+    } else {
+      const key = trimmed.toLowerCase();
+      if (!seenUnmatched.has(key)) {
+        seenUnmatched.add(key);
+        unmatched.push(trimmed);
+      }
+    }
   }
 
   for (const term of splitTerms(rawText)) {

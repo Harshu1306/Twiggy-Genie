@@ -381,7 +381,10 @@ class GeminiProvider(LLMProvider):
                                 "functionCall": {
                                     "name": tc["name"],
                                     "args": tc.get("arguments") or {},
-                                }
+                                },
+                                # Required by Gemini 2.5+ when replaying tool calls originated by
+                                # another provider (e.g., Groq -> Gemini mid-turn fallback).
+                                "thoughtSignature": "skip_thought_signature_validator",
                             }
                         )
                     if parts:
@@ -394,19 +397,23 @@ class GeminiProvider(LLMProvider):
                     parsed = {"result": payload}
                 if not isinstance(parsed, dict):
                     parsed = {"result": parsed}
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": msg["name"],
-                                    "response": parsed,
-                                }
-                            }
-                        ],
+                fr_part = {
+                    "functionResponse": {
+                        "name": msg["name"],
+                        "response": parsed,
                     }
-                )
+                }
+                # Gemini requires parallel tool responses for one model turn to be grouped
+                # inside a single user turn rather than consecutive user turns.
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and contents[-1]["parts"]
+                    and all("functionResponse" in p for p in contents[-1]["parts"])
+                ):
+                    contents[-1]["parts"].append(fr_part)
+                else:
+                    contents.append({"role": "user", "parts": [fr_part]})
 
         declarations = [
             {

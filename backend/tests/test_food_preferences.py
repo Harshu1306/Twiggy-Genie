@@ -54,7 +54,7 @@ def test_allergen_mapping_unmatched_warning_and_location_fallback(client: TestCl
     assert upd.status_code == 200, upd.text
     body = upd.json()
 
-    assert body["allergens"] == ["dairy", "peanut", "shellfish"]
+    assert body["allergens"] == ["dairy", "mustard", "peanut", "sesame", "shellfish"]
     assert body["unmatched_allergens"] == ["sesame", "mustard"]
     assert body["disliked_foods"] == ["mushroom", "paneer"]
     assert body["preferences_configured"] is True
@@ -62,6 +62,24 @@ def test_allergen_mapping_unmatched_warning_and_location_fallback(client: TestCl
     assert (body["lat"], body["lng"]) == CITY_CENTROIDS["Bengaluru"]
     assert any("cannot guarantee safety" in w.lower() and "sesame" in w.lower() for w in body["warnings"])
     assert any("far from bengaluru" in w.lower() for w in body["warnings"])
+
+    # Preserved on GET /api/profile (page refresh) and POST /api/auth/login (re-login)
+    refreshed = client.get("/api/profile", headers=auth_headers(token))
+    assert refreshed.status_code == 200
+    assert refreshed.json()["allergens"] == ["dairy", "mustard", "peanut", "sesame", "shellfish"]
+
+    relogin = client.post(
+        "/api/auth/login",
+        json={"email": "pref1@example.com", "password": "password123"},
+    )
+    assert relogin.status_code == 200
+    assert relogin.json()["user"]["allergens"] == [
+        "dairy",
+        "mustard",
+        "peanut",
+        "sesame",
+        "shellfish",
+    ]
 
     # 2. In-city coordinates (within 50 km of Bengaluru centroid) are preserved
     upd_near = client.put(
@@ -250,3 +268,174 @@ async def test_disliked_foods_enforced_over_mcp_and_tool_names_unchanged(
         )
         assert ac["ok"] is False
         assert ac["error_code"] == "DISLIKED_FOOD_BLOCKED"
+
+
+@pytest.mark.asyncio
+async def test_profile_unsupported_allergen_persists_blocks_rest_and_mcp_and_allows_explicit_removal(
+    live_server_url: str, db_session: Session  # noqa: F811
+) -> None:
+    """End-to-end persistence & enforcement of unsupported allergens entered via profile editor:
+    - Persisted in user profile across refresh (GET /api/profile) and re-login (POST /api/auth/login).
+    - Removes unverified cart items, bumps profile_version, and invalidates pending confirmations.
+    - Blocks recommendations, cart additions, previews, and orders across REST and live /mcp.
+    - Can be explicitly removed from the profile to restore ordering.
+    """
+    async with httpx.AsyncClient(timeout=30.0) as http:
+        signup_resp = await http.post(
+            f"{live_server_url}/api/auth/signup",
+            json={
+                "email": "sesame_persist@example.com",
+                "password": "password123",
+                "name": "Sesame User",
+                "city": "Bengaluru",
+                "diet": "veg",
+                "allergens": [],
+            },
+        )
+        assert signup_resp.status_code == 201, signup_resp.text
+        token = signup_resp.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        initial_version = signup_resp.json()["user"]["profile_version"]
+
+        # Add D0001 to cart, preview order, and bind pending confirmation on a chat session
+        assert (
+            await http.post(
+                f"{live_server_url}/api/cart/items",
+                json={"dish_id": "D0001", "quantity": 1},
+                headers=headers,
+            )
+        ).status_code == 200
+        pv_before = await http.post(
+            f"{live_server_url}/api/orders/preview", json={}, headers=headers
+        )
+        assert pv_before.status_code == 200
+        old_conf_id = pv_before.json()["confirmation_id"]
+
+        sess_id = uuid.UUID(
+            (await http.post(f"{live_server_url}/api/chat/sessions", json={}, headers=headers))
+            .json()["id"]
+        )
+        cs_row = db_session.get(ChatSession, sess_id)
+        assert cs_row is not None
+        cs_row.pending_confirmation_id = old_conf_id
+        cs_row.pending_confirmation_step = 1
+        db_session.commit()
+
+        # Enter unsupported allergen "sesame" through profile editor (PUT /api/profile)
+        upd = await http.put(
+            f"{live_server_url}/api/profile",
+            json={"allergens": [], "allergen_text": "sesame"},
+            headers=headers,
+        )
+        assert upd.status_code == 200, upd.text
+        upd_body = upd.json()
+        assert upd_body["allergens"] == ["sesame"]
+        assert upd_body["unmatched_allergens"] == ["sesame"]
+        assert upd_body["profile_version"] == initial_version + 1
+        assert any(
+            "cannot guarantee safety" in w.lower() and "sesame" in w.lower()
+            for w in upd_body["warnings"]
+        )
+        # Cart was rechecked & cleared because safety for sesame cannot be verified
+        assert upd_body["cart"]["items"] == []
+        assert len(upd_body["removed_cart_items"]) == 1
+
+        # Pending chat confirmation invalidated & old confirmation ID cannot place an order
+        db_session.expire_all()
+        cs_after = db_session.get(ChatSession, sess_id)
+        assert cs_after is not None
+        assert cs_after.pending_confirmation_id is None
+        assert cs_after.pending_confirmation_step == 0
+
+        stale_place = await http.post(
+            f"{live_server_url}/api/orders",
+            json={"confirmation_id": old_conf_id},
+            headers=headers,
+        )
+        assert stale_place.status_code in (400, 409, 422)
+        assert (await http.get(f"{live_server_url}/api/orders", headers=headers)).json() == []
+
+        # Preserved after page refresh (GET /api/profile) and fresh login (POST /api/auth/login)
+        prof_refresh = (await http.get(f"{live_server_url}/api/profile", headers=headers)).json()
+        assert prof_refresh["allergens"] == ["sesame"]
+
+        login_resp = await http.post(
+            f"{live_server_url}/api/auth/login",
+            json={"email": "sesame_persist@example.com", "password": "password123"},
+        )
+        assert login_resp.status_code == 200
+        assert login_resp.json()["user"]["allergens"] == ["sesame"]
+        fresh_token = login_resp.json()["token"]
+        fresh_headers = {"Authorization": f"Bearer {fresh_token}"}
+
+        # Blocked across REST (search, menu, add_to_cart)
+        sr_rest = (await http.get(f"{live_server_url}/api/restaurants", headers=fresh_headers)).json()
+        assert sr_rest["count"] == 0
+        menu_rest = (
+            await http.get(
+                f"{live_server_url}/api/restaurants/R001/menu",
+                params={"safe_only": True},
+                headers=fresh_headers,
+            )
+        ).json()
+        assert menu_rest["dishes"] == []
+
+        add_rest = await http.post(
+            f"{live_server_url}/api/cart/items",
+            json={"dish_id": "D0001", "quantity": 1},
+            headers=fresh_headers,
+        )
+        assert add_rest.status_code == 422
+        assert add_rest.json()["error_code"] == "UNSUPPORTED_ALLERGEN"
+
+    # Blocked across live /mcp server
+    async with (
+        httpx2.AsyncClient(headers={"Authorization": f"Bearer {fresh_token}"}) as mcp_http,
+        streamable_http_client(f"{live_server_url}/mcp", http_client=mcp_http) as (
+            read_stream,
+            write_stream,
+        ),
+        ClientSession(read_stream, write_stream) as session,
+    ):
+        await session.initialize()
+        sr_mcp = _extract_payload(await session.call_tool("search_restaurants", {}))
+        assert sr_mcp["count"] == 0
+        gm_mcp = _extract_payload(
+            await session.call_tool("get_menu", {"restaurant_id": "R001", "safe_only": True})
+        )
+        assert gm_mcp["dishes"] == []
+        ac_mcp = _extract_payload(
+            await session.call_tool("add_to_cart", {"dish_id": "D0001", "quantity": 1})
+        )
+        assert ac_mcp["ok"] is False
+        assert ac_mcp["error_code"] == "UNSUPPORTED_ALLERGEN"
+
+    # Explicitly remove "sesame" from profile -> ordering restored cleanly
+    async with httpx.AsyncClient(timeout=30.0) as http:
+        clear_upd = await http.put(
+            f"{live_server_url}/api/profile",
+            json={"allergens": [], "allergen_text": ""},
+            headers=fresh_headers,
+        )
+        assert clear_upd.status_code == 200
+        assert clear_upd.json()["allergens"] == []
+        assert clear_upd.json()["unmatched_allergens"] == []
+        assert clear_upd.json()["warnings"] == []
+        assert clear_upd.json()["profile_version"] == initial_version + 2
+
+        add_ok = await http.post(
+            f"{live_server_url}/api/cart/items",
+            json={"dish_id": "D0001", "quantity": 1},
+            headers=fresh_headers,
+        )
+        assert add_ok.status_code == 200
+        pv_ok = await http.post(
+            f"{live_server_url}/api/orders/preview", json={}, headers=fresh_headers
+        )
+        assert pv_ok.status_code == 200
+        place_ok = await http.post(
+            f"{live_server_url}/api/orders",
+            json={"confirmation_id": pv_ok.json()["confirmation_id"]},
+            headers=fresh_headers,
+        )
+        assert place_ok.status_code == 201

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
+  formatAuthError,
   validateEmail,
   validateLoginForm,
   validateLoginPassword,
@@ -18,8 +19,57 @@ test("validateEmail rejects empty and invalid formats, accepts valid emails", ()
   assert.equal(validateEmail("user@domain"), "Enter a valid email address.");
   assert.equal(validateEmail("user@domain.c"), "Enter a valid email address.");
   assert.equal(validateEmail("user name@example.com"), "Enter a valid email address.");
+  assert.equal(validateEmail("user..name@example.com"), "Enter a valid email address.");
+  assert.equal(validateEmail(".user@example.com"), "Enter a valid email address.");
   assert.equal(validateEmail("asha@example.com"), null);
   assert.equal(validateEmail("  asha+test@sub.example.co.in  "), null);
+});
+
+test("formatAuthError handles unregistered accounts, wrong password, duplicates, and server errors", () => {
+  const unregistered = formatAuthError(
+    {
+      status: 401,
+      errorCode: "INVALID_CREDENTIALS",
+      message: "Incorrect email or password",
+      extra: { account_exists: false },
+    },
+    "login"
+  );
+  assert.equal(unregistered.action, "signup");
+  assert.ok(unregistered.message.toLowerCase().includes("couldn't find an account"));
+
+  const wrongPw = formatAuthError(
+    {
+      status: 401,
+      errorCode: "INVALID_CREDENTIALS",
+      message: "Incorrect email or password",
+      extra: { account_exists: true },
+    },
+    "login"
+  );
+  assert.equal(wrongPw.action, undefined);
+  assert.ok(wrongPw.message.includes("Incorrect email or password"));
+
+  const dup = formatAuthError(
+    {
+      status: 409,
+      errorCode: "EMAIL_EXISTS",
+      message: "An account with this email already exists.",
+      extra: {},
+    },
+    "signup"
+  );
+  assert.equal(dup.action, "signin");
+  assert.ok(dup.message.toLowerCase().includes("already exists"));
+
+  const server500 = formatAuthError(
+    { status: 503, errorCode: null, message: "Internal Server Error", extra: {} },
+    "login"
+  );
+  assert.ok(server500.message.toLowerCase().includes("temporarily unavailable"));
+
+  const networkErr = formatAuthError(new TypeError("Failed to fetch"), "signup");
+  assert.ok(networkErr.message.toLowerCase().includes("unable to connect"));
 });
 
 test("validateLoginPassword requires non-empty password", () => {
@@ -84,8 +134,16 @@ test("login page keeps demo secondary without technical jargon and redirects pro
   assert.ok(loginSrc.includes("Try a demo"));
   assert.ok(loginSrc.includes("Try Genie with a temporary demo profile."));
   assert.ok(loginSrc.includes("Incorrect email or password"));
+  assert.ok(loginSrc.includes("Please sign up"));
   assert.ok(!loginSrc.includes("/api/eval/token"));
   assert.ok(!loginSrc.includes("MCP bearer"));
+
+  const signupSrc = fs.readFileSync(
+    path.resolve("src/app/signup/page.tsx"),
+    "utf8"
+  );
+  assert.ok(signupSrc.includes("Please sign in"));
+  assert.ok(!signupSrc.includes('type="tel"'));
 
   const homeSrc = fs.readFileSync(path.resolve("src/app/page.tsx"), "utf8");
   const profileSrc = fs.readFileSync(

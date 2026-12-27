@@ -3,7 +3,14 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { ArrowLeft, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Copy,
+  KeyRound,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import {
   API_BASE_URL,
   clearStoredToken,
@@ -32,6 +39,8 @@ export default function ProfilePage() {
   const [address, setAddress] = useState("");
   const [diet, setDiet] = useState<DietType>("nonveg");
   const [allergens, setAllergens] = useState<string[]>([]);
+  const [allergenText, setAllergenText] = useState("");
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [defaultBudget, setDefaultBudget] = useState("");
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -72,6 +81,7 @@ export default function ProfilePage() {
     e.preventDefault();
     setSaving(true);
     setSavedMsg(null);
+    setWarnings([]);
     setError(null);
     const budgetCheck = validateOptionalWholeBudget(defaultBudget);
     if (budgetCheck.error) {
@@ -86,10 +96,14 @@ export default function ProfilePage() {
         address,
         diet,
         allergens,
+        allergen_text: allergenText,
         default_budget: budgetCheck.value ?? undefined,
         clear_default_budget: budgetCheck.value === null,
       });
       setProfile(updated);
+      setAllergens(updated.allergens);
+      setAllergenText("");
+      setWarnings(updated.warnings || []);
       setSavedMsg("Profile saved (pending confirmations invalidated).");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save profile");
@@ -222,8 +236,8 @@ export default function ProfilePage() {
                 </div>
               </div>
 
-              <div>
-                <label className="mb-1.5 block font-bold text-[#2B2321]">
+              <div className="space-y-2">
+                <label className="block font-bold text-[#2B2321]">
                   Allergens (hard-blocked in code)
                 </label>
                 <div className="flex flex-wrap gap-1.5">
@@ -244,9 +258,68 @@ export default function ProfilePage() {
                       </button>
                     );
                   })}
+                  {allergens
+                    .filter(
+                      (a) => !(KNOWN_ALLERGENS as readonly string[]).includes(a)
+                    )
+                    .map((a) => (
+                      <button
+                        key={a}
+                        type="button"
+                        onClick={() => toggleAllergen(a)}
+                        title={`Remove untracked allergen ${a}`}
+                        className="inline-flex items-center gap-1 rounded-full border border-[#8A5A00] bg-[#FBF2C4] px-3 py-1 text-[11px] font-semibold text-[#2B2321] transition hover:bg-[#F4DC6B]"
+                      >
+                        <span>{a}</span>
+                        <span aria-hidden="true">×</span>
+                      </button>
+                    ))}
                 </div>
+                <input
+                  type="text"
+                  value={allergenText}
+                  onChange={(e) => setAllergenText(e.target.value)}
+                  placeholder="Other allergies (e.g. sesame, mustard)"
+                  className="w-full rounded-2xl border border-[#E6DDD0] bg-[#FFFDF8] px-3.5 py-2 text-xs text-[#2B2321] outline-none focus:border-[#2B2321] focus:ring-2 focus:ring-[#F4DC6B]"
+                />
+                {allergens.some(
+                  (a) => !(KNOWN_ALLERGENS as readonly string[]).includes(a)
+                ) && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-1.5 rounded-2xl border border-[#E6C84F] bg-[#FBF2C4] px-3 py-2 text-[11px] text-[#2B2321]"
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8A5A00]" />
+                    <span>
+                      We cannot guarantee safety for:{" "}
+                      <strong>
+                        {allergens
+                          .filter(
+                            (a) =>
+                              !(KNOWN_ALLERGENS as readonly string[]).includes(
+                                a
+                              )
+                          )
+                          .join(", ")}
+                      </strong>
+                      . Ordering is blocked until untracked allergens are
+                      removed (click a tag above and save).
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
+
+            {warnings.length > 0 && (
+              <div
+                role="alert"
+                className="space-y-1 rounded-2xl border border-[#E6C84F] bg-[#FBF2C4] px-3.5 py-2 text-xs text-[#2B2321]"
+              >
+                {warnings.map((w, i) => (
+                  <p key={i}>{w}</p>
+                ))}
+              </div>
+            )}
 
             {savedMsg && (
               <div className="rounded-2xl bg-[#EAF6EE] px-3.5 py-2 text-xs font-semibold text-[#246A47]">
